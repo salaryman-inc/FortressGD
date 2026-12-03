@@ -11,7 +11,7 @@ This document is the source of truth. If code and this spec disagree, change the
 
 ## 1. Purpose
 
-FortressGD is an open-source **release toolchain** for Godot 4. It produces production exports that stock, version-pinned unpackers (GDRE Tools, KeyDot, gdke, GodotPCKExplorer in documented versions) cannot one-click recover.
+FortressGD is an open-source **release toolchain** for Godot 4. It produces production exports that stock, version-pinned unpackers (GDRE Tools, KeyDot, GodotPCKExplorer in the versions `testdata/fixtures/unpackers.lock.json` pins) cannot one-click recover. gdke, pinned there too, is a runtime tool: it hooks the running game and captures the key the game uses, which §1.3 leaves out of scope.
 
 It is not a Godot fork, not DRM, and not an anti-cheat.
 

@@ -83,22 +83,50 @@ If that cross-compile fails in your environment, build on a Windows runner with 
 
 ## Unpacker fixtures (optional)
 
-`testdata/fixtures/unpackers.lock.json` pins KeyDot **v1.0.3** (`https://github.com/Titoot/KeyDot`).
+`testdata/fixtures/unpackers.lock.json` pins the four stock tools DESIGN.md §1 names. Each entry records the repository, tag, release asset, download URL, SHA-256, the binary inside the asset, the environment variable that points at the downloaded asset, the platform it runs on, the Godot versions it supports, and the test class that runs it.
 
-Only KeyDot is pinned today. The end-to-end workflow also runs the latest GDRE Tools release (below). gdke and GodotPCKExplorer, which DESIGN.md §1 also names, have no regression test yet.
+| Tool | Pin | Platform | Test | Asset digest |
+| --- | --- | --- | --- | --- |
+| KeyDot | [`v1.0.3`](https://github.com/Titoot/KeyDot) `keydot.exe` | `windows`, native on a Windows runner | `KeyDotTests` | `sha256:048cd2db98af3d09612284bdebd7b4f899dfef085edce9f24d3d2b921248f326` |
+| GDRE Tools | [`v2.7.4`](https://github.com/GDRETools/gdsdecomp) `GDRE_tools-v2.7.4-linux.zip` | `linux`, native | `GdreTests` | `sha256:3dc4f1244dda62e41e0c952ac00a69e60e07f3b0d5a211164806bf9d41a54758` |
+| GodotPCKExplorer | [`1.6.0`](https://github.com/DmitriySalnikov/GodotPCKExplorer) `GodotPCKExplorer_1.6.0_native-console-linux-64.zip` | `linux`, native console build | `PckExplorerTests` | `sha256:2037eeba560f5ee6a8f811b5b436db2e58025e862d3c55bf849a53fc7a047b6d` |
+| gdke | [`0.2.3`](https://github.com/char-ptr/gdke) `gdke-gui.exe` | `windows`, not run | none | `sha256:d51c5d35e3b497a028b6f210936c68cf413d2626998169dbb31fb28ecd7cadc0` |
 
-CI obtains the binary from GitHub Releases (do not vendor it):
+Repositories: https://github.com/Titoot/KeyDot, https://github.com/GDRETools/gdsdecomp, https://github.com/DmitriySalnikov/GodotPCKExplorer, https://github.com/char-ptr/gdke (formerly `pozm/gdke`). The environment variables that point at the downloaded assets are `FORTRESSGD_KEYDOT`, `FORTRESSGD_GDRE`, `FORTRESSGD_PCKEXPLORER` and `FORTRESSGD_GDKE` (reserved; no test reads it).
+
+Every tool except KeyDot has a Linux build, so only KeyDot needs Windows; nothing runs under Wine. The SHA-256s are GitHub's published asset digests, checked against a download, except gdke's: its release has no published digest, so the pin is the hash of a download.
+
+**gdke is pinned but not tested.** It is not a static extractor. It starts the game, injects a DLL and hooks `FileAccessEncrypted::open_and_parse`, which receives the pack key when the game opens its pack. FortressGD templates pass their derived key through that call too, so given a working byte signature gdke prints that build's pack key. DESIGN.md §1.3 puts anything that executes the build out of scope. The pinned release is also a GUI that asks for the signature by hand and ships none for Godot 4.6 or 4.7, so there is no one-click run to test. A test asserting "gdke prints no key" would only show that it was given no working signature.
+
+Binaries are never vendored. CI downloads each asset from the lock's URL, and each test checks the asset against the pinned sha256 before it unpacks or runs anything. Without `FORTRESSGD_UNPACKER_TESTS=1`, or without a binary or an input, the tests skip; the default `python3 tests/run.py` needs none of them. The e2e jobs fail if any of these tests skip.
 
 ```bash
-curl -L -o keydot.exe \
-  https://github.com/Titoot/KeyDot/releases/download/v1.0.3/keydot.exe
-# sha256 048cd2db98af3d09612284bdebd7b4f899dfef085edce9f24d3d2b921248f326
 export FORTRESSGD_UNPACKER_TESTS=1
-export FORTRESSGD_KEYDOT="$PWD/keydot.exe"
-python3 tests/run.py
+export FORTRESSGD_GDRE=/path/to/GDRE_tools-v2.7.4-linux.zip
+export FORTRESSGD_PCKEXPLORER=/path/to/GodotPCKExplorer_1.6.0_native-console-linux-64.zip
+export FORTRESSGD_VANILLA_PCK=/path/to/vanilla.pck      # the official editor's export, no FortressGD
+export FORTRESSGD_PROTECTED_PCK=/path/to/game.pck        # the derived-key build (dialect = false)
+export FORTRESSGD_DIALECT_PCK=/path/to/dialect/game.pck  # the dialect build
+export FORTRESSGD_UNPACKER_PROJECT=/path/to/project      # .fortressgd.toml and the secret both came from
+python3 -m unittest -v tests.test_unpackers.GdreTests tests.test_unpackers.PckExplorerTests
 ```
 
-Set `FORTRESSGD_PROTECTED_EXE` to the protected `game.exe`, and `FORTRESSGD_PROTECTED_PCK` to its `game.pck` (it defaults to `game.pck` next to the exe). KeyDot prints a 32-byte "key" whenever its pattern scan lands somewhere, even on unrelated bytes, so the test does not count output as a recovery. It tries every 64-hex value KeyDot prints against the pack's encrypted directory, whose plaintext MD5 shows whether a key is right. The test fails only if one of them decrypts it. It also fails if KeyDot printed nothing or the pack directory is not encrypted, because then the check proves nothing. Absence of the binary must not fail the default test run.
+What each test asserts. Every failure check has a positive control on the vanilla pack, so a tool that cannot run on the machine fails the suite instead of passing it:
+
+- **GDRE Tools.** Control: `--list-files` lists every path of the vanilla pack, and `--recover` writes `.gd` text containing the sample script's string literal. Then:
+  - On the dialect pack, `--list-files` prints none of its paths. GDRE prints its help text after an error, and the help's examples name `res://main.gdc`, so lines that also appear in `--help` are ignored.
+  - On the derived-key pack, `--list-files` prints none of its paths, and `--recover` writes no `.gd` file for a packed script and no file containing the literal.
+  - Nameless bytecode is not tested yet. No FortressGD export writes it ([#73](https://github.com/salaryman-inc/FortressGD/issues/73)): the patch that drops the name tables is compiled only into templates, which load bytecode but never write it. `restock()` in `tests/test_unpackers.py` is kept for that test. It removes the pack layer with the build's key, so the test can check the bytecode on its own.
+- **GodotPCKExplorer.** Control: `-l` lists every path of the vanilla pack. Its console build writes UTF-16, which the test decodes; without the control, a decoding mistake would make the failure checks pass on nothing. On the dialect pack and on the derived-key pack (no key given), it prints none of their paths.
+- **KeyDot.** Set `FORTRESSGD_KEYDOT` to `keydot.exe`, `FORTRESSGD_PROTECTED_EXE` to the protected `game.exe`, and `FORTRESSGD_PROTECTED_PCK` to its `game.pck` (by default, `game.pck` next to the exe). KeyDot prints a 32-byte "key" whenever its pattern scan lands somewhere, even on unrelated bytes, so the test does not count output as a recovery. It tries every 64-hex value KeyDot prints against the pack's encrypted directory, whose plaintext MD5 shows whether a key is right. The test fails only if one of them decrypts it. It also fails if KeyDot printed nothing or the pack directory is not encrypted, because then the check proves nothing.
+
+To check the pins against GitHub, or to list a release's assets when re-pinning, run the **Unpacker pins** job of `ci.yml` by hand (Actions, CI, Run workflow), or locally with a token:
+
+```bash
+GH_TOKEN=... python3 -m tests.unpacker_pins --list
+```
+
+It fails if an asset is missing, or if a download does not match the lock or GitHub's published digest. When you bump a pinned Godot tag, check each entry's `godot` range and re-pin any tool that does not cover the new tag.
 
 ## Mangler and shader minifier parity (optional, needs Godot)
 
@@ -128,11 +156,12 @@ The shader minifier exists twice the same way (`fortressgd/core/shader_minify.py
 1. builds Linux and Windows templates in Docker with a throwaway secret,
 2. exports `testdata/sample_project` with the official editor (derived key and mangling, `dialect = false`) and runs `verify`,
 3. checks `export_presets.cfg` is restored, and runs the exported Linux game headless,
-4. runs the **latest** GDRE Tools release (gdsdecomp) with `--recover` on the protected Linux pack and fails if any script contents come back (`.github/actions/gdre-check`). A control run first lists a plain pack, so a GDRE that cannot run on the runner fails the job instead of passing it. The version tested is in the job summary.
+4. runs the **latest** GDRE Tools release (gdsdecomp) with `--recover` on the protected Linux pack and fails if any script contents come back (`.github/actions/gdre-check`). A control run first lists a plain pack, so a GDRE that cannot run on the runner fails the job instead of passing it. The version tested is in the job summary. The pinned version runs in step 9.
 5. turns on `sign_packs`, builds the `-sig` Linux template, exports a signed pack and runs it, then checks the same template refuses the earlier unsigned pack and a copy with a corrupted signature,
 6. runs the pinned KeyDot against the protected Windows build on a Windows runner,
 7. in a separate job with `dialect = true` (and mangling), builds the shared export editor, and builds a dialect Linux template the 0.2 way: it compiles the build image, then relinks the template in it. It exports with the official editor also on `FORTRESSGD_GODOT`, checks the pack is not stock GDPC, runs GDRE Tools against it as in step 4, runs it with the template, and checks the editor exits on a malformed `FORTRESSGD_PACK_PARAMS` without writing a pack.
 8. on Godot 4.7.2, measures two warm relinks in that build image: a second project's template (another secret), and the first project's at `key_epoch = 1`. Then it runs the cross-build check below on the three templates.
+9. runs the pinned GDRE Tools and GodotPCKExplorer (above) against the derived-key and dialect packs, with a vanilla export by the official editor (`--export-pack`) as the positive control.
 
 ### Cross-build check
 
@@ -159,6 +188,6 @@ e2e run 47036105458 broke that assumption. In a template the key routine is call
 
 These checks show that builds differ. They do not show that no static extractor for FortressGD builds in general can be written: a tool that recognizes the generator's grammar of operations and forms, rather than one build's bytes, is not ruled out, though it must now handle every form of every operation. The unit tests in `tests/test_cross_build.py` cover the extractor and the comparison without a Godot build.
 
-GDRE is deliberately unpinned: the point is to notice when a new release learns to read FortressGD builds. KeyDot stays pinned by sha256 in `unpackers.lock.json`.
+Step 4 runs the latest GDRE release on purpose: the point is to notice when a new release learns to read FortressGD builds. Step 9 and the KeyDot job run the versions pinned by sha256 in `unpackers.lock.json`, so a failure there is a regression in FortressGD, not a new tool.
 
-Not covered yet: exporting and running a build at a key epoch above 0, signed packs with the dialect, Windows dialect templates, gdke and GodotPCKExplorer.
+Not covered yet: exporting and running a build at a key epoch above 0, signed packs with the dialect, Windows dialect templates. gdke is pinned but not run (see Unpacker fixtures).

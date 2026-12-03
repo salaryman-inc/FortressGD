@@ -50,6 +50,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 
 - Packed `.gdc` omits stock identifier/line tables; runtime names live in an `FGDN` trailer
 - `verify` fails if those debug tables are still present
+- **Known gap ([#73](https://github.com/salaryman-inc/FortressGD/issues/73)):** no FortressGD export writes nameless bytecode yet. The patch is compiled into templates, which can load it, but not into an exporting editor. With `nameless_bytecode = true`, `verify` fails on every export.
 
 **Pack signatures** (off by default)
 
@@ -485,7 +486,7 @@ Build templates once per `(godot version, patchset, secret hash, platform)` and 
 
 Cache key: `fgd-templates-{godot}-{patchset}-{secret_hash}-g{generator}-{platforms}-e{key_epoch}[-sig]`. Pass `key_epoch` to the Action when the project sets `[production].key_epoch`. At a release tag, the Action downloads the release's `images.lock.json`, checks its provenance with `gh attestation verify` and relinks in the pinned build images. The secret never enters the build container: `templates build` writes `fortressgd_gen.cpp` (the encoded pack key and public values) on the host and passes only that file and the public `secret_hash` to Docker.
 
-The weekly end-to-end workflow (`.github/workflows/e2e.yml`) builds real templates, exports the sample project, and runs a pinned KeyDot version against the protected Windows build; KeyDot failing to recover the key or project is a pass. Locally the same test is opt-in (`FORTRESSGD_UNPACKER_TESTS=1`). The same workflow runs the latest GDRE Tools release with `--recover` on the protected Linux builds, with and without the dialect, and fails if any script contents come back, and checks that a `sign_packs` template refuses unsigned and tampered packs. Its cross-build check builds the sample project with two secrets and at two key epochs, and checks that an extractor written for one build fails on the others (DESIGN.md §18.7). gdke and GodotPCKExplorer are not tested yet, so the claim that they fail rests on design reasoning, not on a test run. See [`docs/ci.md`](docs/ci.md).
+The weekly end-to-end workflow (`.github/workflows/e2e.yml`) builds real templates, exports the sample project, and runs the unpackers pinned by sha256 in `testdata/fixtures/unpackers.lock.json`. KeyDot runs against the protected Windows build. GDRE Tools and GodotPCKExplorer run against the protected Linux packs, with and without the dialect, and must not list their files or recover scripts. Each tool must succeed on a vanilla export of the same project, which proves it ran. Locally these tests are opt-in (`FORTRESSGD_UNPACKER_TESTS=1`). The same workflow also runs the latest GDRE Tools release with `--recover` on the protected Linux builds, with and without the dialect, and fails if any script contents come back, and checks that a `sign_packs` template refuses unsigned and tampered packs. Its cross-build check builds the sample project with two secrets and at two key epochs, and checks that an extractor written for one build fails on the others (DESIGN.md §18.7). gdke is pinned but not run: it hooks the running game to capture the key, which the threat model leaves out of scope, and with a working signature it does capture the build's pack key. See [`docs/ci.md`](docs/ci.md).
 
 ---
 
@@ -520,7 +521,7 @@ Tests: `python3 tests/run.py`. See [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 | | [Official encrypt][official] | [Godot-Secure][godot-secure] | [GDMaim][gdmaim] | [ChaosProtector][chaos] | FortressGD |
 |---|---|---|---|---|---|
-| Stock KeyDot/GDRE | Usually succeed (KeyDot reads Windows and Web builds) | Project claims fail | Pack opens; scripts are obfuscated | Vendor claims fail (Windows x86-64) | Target: fail (KeyDot and latest GDRE checked by the e2e workflow) |
+| Stock KeyDot/GDRE | Usually succeed (KeyDot reads Windows and Web builds) | Project claims fail | Pack opens; scripts are obfuscated | Vendor claims fail (Windows x86-64) | Target: fail (pinned KeyDot, GDRE and GodotPCKExplorer, and latest GDRE, checked by the e2e workflow) |
 | Editor | Official + custom templates | Patched editor | Official (4.5+) | Official | Official |
 | Source leaks | Your problem | Your problem | Your problem (strips comments only) | Not advertised | `verify` fails the build |
 | Script names | Intact | Intact (token IDs optionally scrambled) | Identifiers mangled; file paths intact | Not advertised | Optional mangler |
