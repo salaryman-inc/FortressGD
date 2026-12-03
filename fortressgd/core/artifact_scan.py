@@ -11,7 +11,9 @@ Four kinds, each a reason `fortressgd verify` fails:
   An executable with an embedded stock pack is caught too. There is no GDSC
   check: nameless bytecode keeps the stock GDSC magic (0003 drops only the name
   tables), and unencrypted bytecode is already a leak in verify (§10 item 5a).
-- anchor-string: a stock Godot string KeyDot-class scanners use to find the key.
+- anchor-string: a stock Godot string KeyDot-class scanners use to find the key,
+  or a 16-byte piece of one (anchor_fragments): an optimizer that folds a decoded
+  string back into constants stores it in 16-byte pieces.
 
 Patterns for the first and last kind live in anchors.json. Hits report the kind,
 a label and the offset, never the matched value of secret material.
@@ -93,6 +95,8 @@ def _needles(
             add(word.encode("utf-16-le"), FINGERPRINT, '"{0}" (UTF-16)'.format(word))
         for text in anchor_strings(anchors, godot_tag):
             add(text.encode("utf-8"), ANCHOR_STRING, '"{0}"'.format(text))
+        for piece in anchors.get("anchor_fragments") or []:
+            add(piece.encode("utf-8"), ANCHOR_STRING, 'piece "{0}"'.format(piece))
     if secret is not None:
         from fortressgd.core.leakscan import secret_needles
 

@@ -1,9 +1,10 @@
 """Generator v2 end-to-end: compiled fortressgd_gen.cpp reproduces the v1 values.
 
-The five API functions, compiled from a generated fortressgd_gen.cpp, must return
+The six API functions, compiled from a generated fortressgd_gen.cpp, must return
 exactly what `fortressgd export` uses: the pack AES key FGD-KDF-1(secret, salt),
 the dialect magic, the index permutation, the opcode tables and the public key.
-If any differs, templates cannot open their own packs.
+If any differs, templates cannot open their own packs. fgd_message() must return
+each message of generator/messages.py, and the binary must not hold their text.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from pathlib import Path
 
 from fortressgd.core.secret import SECRET_BYTES
 from fortressgd.generator.generate import plaintext_values, render_gen_cpp
+from fortressgd.generator.messages import MESSAGE_MAX, MESSAGES
 from fortressgd.generator.opcode_map import FGD_OPCODE_COUNT
 
 _API_HEADER = Path(__file__).resolve().parents[1] / "fortressgd" / "patches" / "common" / "fortressgd_gen_api.h"
@@ -28,6 +30,7 @@ _LOAD = re.compile(r"\bb\[(\d+)\] = enc\[\1\];")
 _MAIN = """
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
 #include "fortressgd_gen_api.h"
 int main() {
 \tuint8_t key[32];
@@ -49,6 +52,12 @@ int main() {
 \tfgd_pack_pubkey(pk);
 \tfor (int i = 0; i < 32; i++) printf("%02x", pk[i]);
 \tprintf("\\n");
+\tfor (uint32_t id = 0; id <= FGD_MSG_SIGNED_MD5 + 1; id++) {
+\t\tchar msg[FGD_MESSAGE_MAX];
+\t\tmemset(msg, 'x', sizeof(msg));
+\t\tfgd_message(id, msg);
+\t\tprintf("[%s]\\n", msg);
+\t}
 \treturn 0;
 }
 """
@@ -78,6 +87,29 @@ class RenderTests(unittest.TestCase):
         key = plaintext_values(self.secret, "4.7.2")["key"]
         key_c = ", ".join("0x{0:02x}".format(b) for b in key).encode("ascii")
         self.assertNotIn(key_c, src)
+
+    def test_source_holds_no_message_text(self) -> None:
+        # #20: FortressGD's messages, the KeyDot anchors among them, are encoded
+        # per build like the key, never written out as text or as plain bytes.
+        src = render_gen_cpp(self.secret, "4.7.2")
+        self.assertIn("void fgd_message(uint32_t p_id, char r_msg[FGD_MESSAGE_MAX]) {", src)
+        for _name, text in MESSAGES:
+            self.assertNotIn(text, src)
+            self.assertNotIn(", ".join("0x{0:02x}".format(b) for b in text.encode("utf-8")[:8]), src)
+
+    def test_messages_fit_and_match_both_headers(self) -> None:
+        # The ids and texts in messages.py, fortressgd_gen_api.h and the editor's
+        # plain-text copy in fortressgd_editor_dialect.h must agree.
+        editor_header = _API_HEADER.parent / "fortressgd_editor_dialect.h"
+        for header in (_API_HEADER, editor_header):
+            text = header.read_text(encoding="utf-8")
+            self.assertIn("#define FGD_MESSAGE_MAX {0}".format(MESSAGE_MAX), text, header.name)
+            for i, (name, _text) in enumerate(MESSAGES):
+                self.assertIn("\t{0} = {1},".format(name, i), text, header.name)
+        listed = re.findall(r'^\t\t"(.*)",$', editor_header.read_text(encoding="utf-8"), re.M)
+        self.assertEqual([m.replace('\\"', '"') for m in listed], [text for _name, text in MESSAGES])
+        for _name, text in MESSAGES:
+            self.assertLess(len(text.encode("utf-8")), MESSAGE_MAX)
 
     def test_the_generator_emits_every_code_form(self) -> None:
         # Across a sample of builds, each equal C++ form from emit.py (DESIGN.md
@@ -173,6 +205,15 @@ class CompiledEndToEndTests(unittest.TestCase):
                 cwd=work, check=True, capture_output=True, timeout=180,
             )
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True, timeout=30).stdout
+            # #20: the optimizer must not fold a message back into text. main.cpp
+            # prints them through "%s", so any 16-byte piece in the binary came
+            # from the generated code. (The v1 fixed-XOR messages were folded into
+            # 16-byte vector constants this way.)
+            binary = exe.read_bytes()
+            for _name, text in MESSAGES:
+                plain = text.encode("utf-8")
+                for i in range(0, len(plain) - 15):
+                    self.assertNotIn(plain[i : i + 16], binary, "{0} {1}: message text in the binary".format(cxx, opt))
         lines = out.splitlines()
         self.assertEqual(lines[0], v["key"].hex(), "pack key mismatch")
         self.assertEqual(lines[1], "{0:08x}".format(v["magic"]), "magic mismatch")
@@ -180,6 +221,9 @@ class CompiledEndToEndTests(unittest.TestCase):
         self.assertEqual([int(x) for x in lines[3].split()], list(v["opcode_map"]), "opcode map mismatch")
         self.assertEqual([int(x) for x in lines[4].split()], list(v["opcode_unmap"]), "opcode unmap mismatch")
         self.assertEqual(lines[5], v["pubkey"].hex(), "pubkey mismatch")
+        # Each message in id order, then "" for an id past the last.
+        expected = ["[{0}]".format(text) for _name, text in MESSAGES] + ["[]"]
+        self.assertEqual(lines[6 : 6 + len(expected)], expected, "message mismatch")
         self.assertEqual(len(v["opcode_map"]), FGD_OPCODE_COUNT)
 
     def test_values_match_v1_across_compilers(self) -> None:

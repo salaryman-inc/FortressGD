@@ -45,7 +45,7 @@ FGD_REQUIRE_SIGNATURE="${FGD_REQUIRE_SIGNATURE:-0}"
 FGD_KEY_EPOCH="${FGD_KEY_EPOCH:-0}"
 # Generator version (fortressgd/generator/codeseed.py CODEGEN_VERSION); template
 # names carry it as -g<N> so generators never share a cached template.
-FGD_GENERATOR="${FGD_GENERATOR:-4}"
+FGD_GENERATOR="${FGD_GENERATOR:-5}"
 FGD_TARGET="${FGD_TARGET:-template_release}"
 FGD_MODE="${FGD_MODE:-source}"
 # SCons lto= for templates. Empty keeps Godot's production default (full LTO with
@@ -403,9 +403,17 @@ if [ "$FGD_TARGET" = "editor" ]; then
         || err "editor was built without the FortressGD defines ($FGD_DEFINES)"
 else
     # The FortressGD defines must reach the compiler. FORTRESSGD_SIGN_PACKS is in every
-    # template and leaves this message in the binary. If it is missing, so are the others.
-    grep -aqF "Pack signature check failed." "$BIN" \
-        || err "template was built without the FortressGD defines ($FGD_DEFINES)"
+    # template, and only its code calls the Ed25519 verifier, so the verifier's curve
+    # constant d (TweetNaCl's 16 int64 limbs, FGD_D in fortressgd_ed25519.cpp) is linked
+    # in only then. If it is missing, so are the other defines. (The template holds no
+    # FortressGD string to look for instead, #20.)
+    python3 - "$BIN" <<'PY' || err "template was built without the FortressGD defines ($FGD_DEFINES)"
+import struct, sys
+FGD_D = (0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+         0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203)
+with open(sys.argv[1], "rb") as f:
+    sys.exit(0 if struct.pack("<16q", *FGD_D) in f.read() else 1)
+PY
 fi
 
 if [ "$FGD_MODE" = "prebuild" ]; then

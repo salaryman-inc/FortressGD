@@ -237,7 +237,7 @@ jobs:
           template() {
             # The cached Linux template for a secret file and epoch suffix ("" or "-e1").
             sh="$(python3 -c 'import sys; from fortressgd.core.kdf import secret_hash; from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex; from pathlib import Path; print(secret_hash(secret_bytes_from_hex(read_secret_file(Path(sys.argv[1])))))' "$1")"
-            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g4$2" ! -name '*.manifest.json' | grep . | head -n 1
+            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g5$2" ! -name '*.manifest.json' | grep . | head -n 1
           }
           a="$(template "$PROJ/.fortressgd.secret" "")"
           b="$(template "$RUNNER_TEMP/second.secret" "")"
@@ -285,8 +285,10 @@ jobs:
           # verify_on_export is on, so each export also runs verify and exits 2 on a leak.
           fortressgd export --preset Linux
           fortressgd export --preset Windows
-          fortressgd verify build/linux/game.pck
-          fortressgd verify build/windows/game.pck
+          # --executable byte-scans the template too: no FortressGD fingerprint and
+          # no KeyDot anchor, whole or in pieces (#20).
+          fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
+          fortressgd verify --executable build/windows/game.exe build/windows/game.pck
           # export restores export_presets.cfg, so the derived key is never left on disk.
           git diff --no-index --exit-code "$RUNNER_TEMP/presets.before" export_presets.cfg
 
@@ -316,7 +318,7 @@ jobs:
           grep -q '^sign_packs = true' .fortressgd.toml
           # export signs the pack; verify_on_export then checks the signature.
           fortressgd export --preset Linux
-          fortressgd verify build/linux/game.pck
+          fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
           run_game() { timeout 120 ./build/linux/game.x86_64 --headless --quit-after 30 2>&1 || true; }
           # Release templates refuse --main-pack (Godot's disable_path_overrides is on
           # by default), so each test pack goes next to a copy of the binary as
@@ -432,6 +434,7 @@ jobs:
           template="$(find ~/.cache/fortressgd/templates -maxdepth 1 -name 'godot-${{ matrix.godot }}-template_release-linux-x86_64-*' ! -name '*.manifest.json')"
           cp "$template" build/linux/game.x86_64
           chmod +x build/linux/game.x86_64
+          fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
           out="$(cd build/linux && timeout 120 ./game.x86_64 --headless --quit-after 30 2>&1 || true)"
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q "FortressGD sample project"

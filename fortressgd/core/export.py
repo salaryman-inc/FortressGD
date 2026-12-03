@@ -191,13 +191,22 @@ def fgd_platform_for_preset(preset: dict[str, Any]) -> str:
 # encrypts every body unless the preset names its own filter.
 DEFAULT_ENCRYPTION_INCLUDE = "*"
 
+# Always encrypted, whatever the preset's filter: project.binary holds the
+# project settings, among them the fortressgd_production feature tag and the
+# plugin's path under editor_plugins, which name the tool (#20).
+ALWAYS_ENCRYPTED = ("project.binary",)
+
 
 def encryption_include_for_preset(preset: dict[str, Any]) -> str:
-    """The preset's own include filter, or "*" when it has none."""
+    """The preset's own include filter plus ALWAYS_ENCRYPTED, or "*" when it has none."""
+    from fortressgd.core.filters import glob_match
+
     current = str(preset.get("encryption_include_filters") or "")
-    if any(part.strip() for part in current.split(",")):
-        return current
-    return DEFAULT_ENCRYPTION_INCLUDE
+    parts = [part.strip() for part in current.split(",") if part.strip()]
+    if not parts:
+        return DEFAULT_ENCRYPTION_INCLUDE
+    missing = [path for path in ALWAYS_ENCRYPTED if not any(glob_match(path, part) for part in parts)]
+    return ", ".join([current.strip()] + missing) if missing else current
 
 
 def _unquote(value: str) -> str:
@@ -574,7 +583,15 @@ def export_preset(
         from fortressgd.core.verify import format_verify_ok, verify_with_config
 
         target = verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver)
-        verify_line = format_verify_ok(verify_with_config(target, cfg, secret))
+        # The executable next to a separate .pck is scanned too: it is the template,
+        # and must name neither the tool nor the KeyDot anchors (#20). An embedded
+        # pack's executable is the target itself, scanned whole.
+        executable = (
+            artifact
+            if artifact != target and artifact.is_file() and artifact.suffix.lower() != ".pck"
+            else None
+        )
+        verify_line = format_verify_ok(verify_with_config(target, cfg, secret, executable=executable))
 
     return {
         "preset": preset_name,

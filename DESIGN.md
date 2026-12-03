@@ -241,7 +241,8 @@ Runtime template:
 - The masking only stops pattern scanners that look for a raw 32-byte key. A tool that knows this layout reads the key directly (§1.3).
 - **Key epochs.** `[production].key_epoch` (integer, default 0) feeds the FGD-KDF-1 salt: `salt = HKDF(secret, domain(tag, "salt"), ...)` for epoch 0 and `domain(tag, "salt|epoch=N")` otherwise. Only the pack key changes; magic, index permutation, opcode map, signing seed, mangle key and `secret_hash` do not. Templates for a non-zero epoch are named `-e<N>` and record `key_epoch` in their manifest; `export` and `verify` use the epoch from `.fortressgd.toml`. An extracted key then opens one release line, not every future build. Rotating the secret (`docs/secrets.md`) still changes everything.
 - Wipe stack buffers after use.
-- Replace or encrypt known anchor strings used by KeyDot (`Can't open encrypted pack directory.` and similar). Use format strings rebuilt at runtime or store encrypted.
+- Replace or encrypt known anchor strings used by KeyDot (`Can't open encrypted pack directory.` and similar). Since generator v5 the template decodes them, and every other message the patches print, with `fgd_message()` from the per-build generated code (§18.3). Until then they were XOR'd with one fixed byte in `fortressgd_kdf.cpp`. That encoding was the same in every template, and because the arrays were not `volatile` the optimizer folded the decode at build time: the e2e templates of December 2026 held `Can't open encrypted pack direct…` as plain 16-byte constants (#20).
+- Add no fixed string to Godot. A string literal in a patch, or a condition Godot's `ERR_FAIL_COND*` macros compile in as text, is the same in every template and names the tool or the option it serves (it did: `!fortressgd_ed25519_verify(...)` and the signature prefix `fortressgd.pack.sig.v1`). `tests/test_patches.py` fails on either in an added line. Patched code is still recognisable by its instructions; the goal is no free label, not a template that cannot be told from stock.
 
 Editor / packer side:
 
@@ -249,7 +250,7 @@ Editor / packer side:
 - CLI computes `aes_key = FGD-KDF-1(secret, salt)` and either:
   - injects it into the export preset at export time in memory, or
   - passes `GODOT_SCRIPT_ENCRYPTION_KEY` / the export CLI equivalent for the duration of one export.
-- The export also sets `encrypt_pck`, `encrypt_directory` and, when the preset's `encryption_include_filters` is empty, `encryption_include_filters="*"` for that run. Godot encrypts a body only when it matches that filter, and an empty filter encrypts none. A non-empty preset filter is kept.
+- The export also sets `encrypt_pck`, `encrypt_directory` and, when the preset's `encryption_include_filters` is empty, `encryption_include_filters="*"` for that run. Godot encrypts a body only when it matches that filter, and an empty filter encrypts none. A non-empty preset filter is kept, with `project.binary` added when the filter does not already cover it: the project settings hold the `fortressgd_production` feature tag and the plugin's path, which name the tool (#20).
 - Do not persist `aes_key` on disk.
 
 If PR-style “patch key bytes into official template” lands upstream, FortressGD may use official templates **only** for the AES layer. Dialect and derived-key patches still require FortressGD templates.
@@ -411,7 +412,7 @@ Do not reimplement the full Godot packer in Python in v1.
 
 - Opcode permutation table for GDScript VM (`opcode_map.py`): data-only `FGD_OPCODE_MAP` / `FGD_OPCODE_UNMAP` in `dialect.gen.h`. Compiler emit and VM dispatch use the table when `FORTRESSGD_OPCODE_MAP` is compiled in.
 - Ed25519 signatures over the pack index when `[production].sign_packs = true`. Public key is data-only (`FGD_PACK_PUBKEY`); the private seed is derived from the project secret, which never ships, so no template or pack yields it.
-  - Signed message: `"fortressgd.pack.sig.v1"` + the on-disk directory bytes from the directory offset to the end of the directory. For an encrypted directory that is the plaintext `u32 file_count` plus the FileAccessEncrypted blob (`md5[16]`, `u64 length`, `iv[16]`, ciphertext padded to 16 bytes). The 64-byte signature sits in the reserved header area at offset 40 (V3/V4).
+  - Signed message: the on-disk directory bytes from the directory offset to the end of the directory, with no prefix. The signing key is derived for pack directories alone (`fortressgd.pack.ed25519.v1`), which already separates this use; the text prefix v1 signed had to be compiled into every template and named the tool (#20). For an encrypted directory that is the plaintext `u32 file_count` plus the FileAccessEncrypted blob (`md5[16]`, `u64 length`, `iv[16]`, ciphertext padded to 16 bytes). The 64-byte signature sits in the reserved header area at offset 40 (V3/V4).
   - The template verifies the signature before it registers any index entry, for plaintext and encrypted directories alike.
   - **How a template learns signatures are required (decision, #11):** `templates build` with `sign_packs = true` passes `FGD_REQUIRE_SIGNATURE=1` into Docker; the generator writes `FGD_REQUIRE_PACK_SIGNATURE = 1` into `dialect.gen.h` (0 otherwise); `manifest.json` records `"require_signature"`; the filename gets `-sig` (§7.1). Such a template refuses a pack whose signature is missing, all-zero, or invalid. `FORTRESSGD_SIGN_PACKS` (passed as Godot's `cppdefines`) stays compiled into every template, so a template without the requirement still rejects an invalid non-zero signature. `fortressgd export` with `sign_packs = true` fails if only the non-`-sig` template is cached.
   - **Encrypted sparse bundles on 4.7.2 (decision, #11):** unsupported with `sign_packs`. Godot 4.7 stores the sparse-bundle directory salt at header offset 40, where the signature goes. The patched reader reads the salt there as upstream does and, when a signature is required, refuses to load such a pack; `fortressgd export` refuses to sign one. Windows and Linux exports are not sparse by default.
@@ -467,10 +468,10 @@ Checks:
 5b. Byte scan of the artifact, and of the game executable given with `--executable` (`core/artifact_scan.py`, #20). It fails with the kind, the file and the offset, never the value:
    - `secret-material`: the project secret, mangler key, pack AES key (for the configured `key_epoch`) or pack-signing seed, as raw bytes, hex, upper-case hex or UTF-16 hex. Needs the secret; the same needles as `leakscan`.
    - `fingerprint`: a string naming FortressGD (`core/anchors.json`), as ASCII or UTF-16LE. Protected builds only (dialect, or an encrypted directory): a Phase 1 pack is readable anyway and its project files name the editor plugin.
-   - `anchor-string`: the stock Godot strings KeyDot-class scanners key on, per Godot tag (`core/anchors.json`). Protected builds only, since a Phase 1 executable is a stock template. Tests check that `0001-key-derive.patch` removes each one.
+   - `anchor-string`: the stock Godot strings KeyDot-class scanners key on, per Godot tag (`core/anchors.json`), or a 16-byte piece of one (`anchor_fragments`): an optimizer that folds a decoded string back into constants stores it in 16-byte pieces, and the v4 templates held exactly those. Protected builds only, since a Phase 1 executable is a stock template. Tests check that `0001-key-derive.patch` removes each one.
    - `stock-magic`: a stock `GDPC` header (magic, format 2–4, major 4) in a dialect build, even one too damaged for check 2 to open. There is no `GDSC` check: nameless bytecode keeps the stock magic, and unencrypted bytecode already fails 5a.
 
-   It reads only the bytes as shipped; encrypted bodies are not decrypted for it. Every pattern is at least 8 bytes, so ciphertext does not match by chance. One pass of a literal alternation takes about 7–8 s per GiB in CPython. `export` scans the pack it verifies; it does not pass the executable yet, because `-sig` templates still contain the signature prefix `fortressgd.pack.sig.v1`, which the template audit (#20, second part) removes.
+   It reads only the bytes as shipped; encrypted bodies are not decrypted for it. Every pattern is at least 8 bytes, so ciphertext does not match by chance. One pass of a literal alternation takes about 7–8 s per GiB in CPython. `export` scans the pack it verifies, and the executable next to it when the pack is a separate file (an embedded pack's executable is the artifact, scanned whole). e2e passes `--executable` for every protected build it verifies, so each template the workflow builds is held to this.
 6. Optional: run pinned KeyDot/GDRE binaries from `unpackers.lock.json` in a sandbox when `FORTRESSGD_UNPACKER_TESTS=1`. Failure of those tools to recover the project is a **pass**.
 
 Do not vendor unpacker binaries in the default clone. Document how CI obtains them.
@@ -639,13 +640,14 @@ Outputs, all build artifacts that are never committed:
   - `fgd_index_perm(uint8_t out[N])`
   - `fgd_opcode_tables(...)`
   - `fgd_pack_pubkey(uint8_t out[32])`
+  - `fgd_message(uint32_t id, char out[FGD_MESSAGE_MAX])` (generator v5): FortressGD's runtime messages (`fortressgd/generator/messages.py`), so the template holds none as text (§5.2). The shared editor never ships and keeps them as plain text in `fortressgd_editor_dialect.h`.
 
   No Godot file includes generated content, so a new project's generated files never invalidate Godot's object files (§18.4).
 
 What changes per build:
 
 1. **Key routine.** The pack key FGD-KDF-1(secret, salt) is split into 3–8 pieces of random sizes. Each piece is stored after a random chain of invertible byte or word operations (XOR, add, rotate, byte permutation, a per-build substitution table). Each operation in the chain is emitted in one of several equivalent C++ forms, also chosen from the code seed (`fortressgd/generator/emit.py`): the loop may run forwards, backwards or two at a time, an XOR or add may use an equal arithmetic expression, a rotate its two operand orders. The form changes only the instructions the operation compiles to, never what it computes, so the same operation on a piece of the same length no longer shares machine code across builds unless both also drew the same form. The copy that loads a piece's stored bytes is written out one byte per statement, in an order drawn from the code seed (generator v4): the loads are volatile, so the compiler keeps that order, and two pieces of the same length share at most a few of those instructions. `fgd_derive_key` undoes the chain in a generated order. The pieces live in separately named arrays across several functions, among decoy arrays of the same sizes, which feed decoy computations into a volatile sink.
-2. **Encoded parameters.** Magic, index permutation, opcode tables and public key are no longer plain arrays. Each one is stored encoded the same way and decoded by its own generated routine. The opcode tables are decoded once at startup into a heap table, so the VM dispatch cost is unchanged.
+2. **Encoded parameters.** Magic, index permutation, opcode tables, public key and FortressGD's messages are no longer plain arrays. Each one is stored encoded the same way and decoded by its own generated routine. The opcode tables are decoded once at startup into a heap table, so the VM dispatch cost is unchanged.
 3. **Layout.** Function order, array order, sizes of padding and decoys, the operation chain and the C++ form of each operation all come from the code seed.
 
 Constraints that replace §14's "headers only" rule:
@@ -702,7 +704,7 @@ Images:
 - Each CLI release pins the digests (`@sha256:`) of its images and refuses any other digest unless the user passes `--image` explicitly.
 - Building the image from source with the same Dockerfile stays supported (`templates build --from-source`), for users who will not run prebuilt toolchains.
 
-Naming and cache: template names and the CI cache key gain the generator version, for example `-g4`. A template from one generator version never reuses another version's cache entry, in either direction.
+Naming and cache: template names and the CI cache key gain the generator version, for example `-g5`. A template from one generator version never reuses another version's cache entry, in either direction.
 
 **Implementation (step 3).**
 

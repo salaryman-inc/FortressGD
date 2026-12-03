@@ -632,6 +632,11 @@ class VerifyCliTests(unittest.TestCase):
             good_sig = sign_index(index, secret, "4.6.2")
             pubkey = public_key_for_secret(secret, "4.6.2")
             self.assertTrue(verify_index(index, good_sig, pubkey))
+            # #20: the signature covers the directory bytes alone, which is what the
+            # template's verifier (0005) checks; no fixed prefix names the tool.
+            from fortressgd.core import ed25519
+
+            self.assertTrue(ed25519.verify(pubkey, index, good_sig))
             other = bytes((b + 3) % 256 for b in secret)
             self.assertFalse(verify_index(index, sign_index(index, other, "4.6.2"), pubkey))
             signed = root / "signed.pck"

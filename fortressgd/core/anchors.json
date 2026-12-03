@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "note": "Byte patterns `fortressgd verify` fails on (DESIGN.md §10). fingerprints name FortressGD; each is matched exactly, as ASCII and as UTF-16LE, so list every letter case to catch. anchor_strings are the stock Godot strings KeyDot-class scanners key on; 0001-key-derive.patch removes each one from the template, and tests check that it still does. Every pattern is at least 8 bytes, so random bytes in an encrypted pack do not match it by chance.",
+  "note": "Byte patterns `fortressgd verify` fails on (DESIGN.md \u00a710). fingerprints name FortressGD; each is matched exactly, as ASCII and as UTF-16LE, so list every letter case to catch. anchor_strings are the stock Godot strings KeyDot-class scanners key on; 0001-key-derive.patch removes each one from the template, and tests check that it still does. anchor_fragments are 16-byte pieces of those strings, for any tag: an optimizer that folds a decoded message back into constants stores it in 16-byte pieces (it did, for the fixed XOR encoding generator v5 replaced), and one piece is as good an anchor as the whole string. Every pattern is at least 8 bytes, so random bytes in an encrypted pack do not match it by chance.",
   "fingerprints": [
     "fortressgd",
     "FortressGD",
@@ -17,5 +17,10 @@
       "Can't open encrypted pack-referenced file \"%s\" from pack \"%s\".",
       "Can't open encrypted pack-referenced file \"%s\" from pack \"%s\" due to error \"%s\"."
     ]
-  }
+  },
+  "anchor_fragments": [
+    "Can't open encry",
+    "pted pack direct",
+    "pted pack-refere"
+  ]
 }

@@ -1,6 +1,6 @@
 """Assemble fortressgd_gen.cpp for generator v2 (DESIGN.md §18.3).
 
-The five functions declared in fortressgd_gen_api.h are defined here, each from a
+The six functions declared in fortressgd_gen_api.h are defined here, each from a
 per-build op chain (fortressgd/generator/emit.py). The plaintext values are the
 exact outputs of the v1 derivations, so a template built from this file opens the
 same packs `fortressgd export` produces: the pack AES key is
@@ -11,7 +11,9 @@ The key is split into 3-8 pieces, each stored under its own chain in a separatel
 named array and reassembled in generated order. Function definition order comes
 from the code stream too. None of the generated code holds the secret, the salt
 or the signing seed; it holds only what the v1 header already did, encoded
-differently.
+differently. fgd_message() decodes FortressGD's own runtime messages
+(generator/messages.py) the same way, so no fixed FortressGD string is compiled
+into a template.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from fortressgd.generator.dialect import (
     derive_pack_magic,
 )
 from fortressgd.generator.emit import emit_decode_fn
+from fortressgd.generator.messages import MESSAGES
 from fortressgd.generator.opchain import build_chain
 from fortressgd.generator.opcode_map import FGD_OPCODE_COUNT, opcode_perm, opcode_unmap
 
@@ -103,6 +106,12 @@ def render_gen_cpp(
     decoders.append(("fgd__omap", _decoder(stream, "fgd__omap", v["opcode_map"], b"omap")))
     decoders.append(("fgd__ounmap", _decoder(stream, "fgd__ounmap", v["opcode_unmap"], b"ounmap")))
     decoders.append(("fgd__pubkey", _decoder(stream, "fgd__pubkey", v["pubkey"], b"pubkey")))
+    messages: list[tuple[str, int]] = []  # (fn name, length), in id order
+    for i, (_const, text) in enumerate(MESSAGES):
+        name = "fgd__m{0}".format(i)
+        plain = text.encode("utf-8")
+        decoders.append((name, _decoder(stream, name, plain, b"msg%d" % i)))
+        messages.append((name, len(plain)))
 
     # Emit the definitions in seed-chosen order (layout varies per build).
     order = list(range(len(decoders)))
@@ -150,6 +159,20 @@ def render_gen_cpp(
 
     lines.append("void fgd_pack_pubkey(uint8_t r_pubkey[32]) {")
     lines.append("\tfgd__pubkey(r_pubkey);")
+    lines.append("}")
+    lines.append("")
+
+    lines.append("void fgd_message(uint32_t p_id, char r_msg[FGD_MESSAGE_MAX]) {")
+    lines.append("\tr_msg[0] = 0;")
+    lines.append("\tswitch (p_id) {")
+    for i, (name, length) in enumerate(messages):
+        lines.append("\t\tcase {0}:".format(i))
+        lines.append("\t\t\t{0}((uint8_t *)r_msg);".format(name))
+        lines.append("\t\t\tr_msg[{0}] = 0;".format(length))
+        lines.append("\t\t\tbreak;")
+    lines.append("\t\tdefault:")
+    lines.append("\t\t\tbreak;")
+    lines.append("\t}")
     lines.append("}")
     lines.append("")
     return "\n".join(lines)

@@ -1,5 +1,5 @@
 diff --git a/core/io/file_access_pack.cpp b/core/io/file_access_pack.cpp
-index ca88c22..40a5edd 100644
+index 6d80e92..e9a78d4 100644
 --- a/core/io/file_access_pack.cpp
 +++ b/core/io/file_access_pack.cpp
 @@ -34,2 +34,5 @@
@@ -8,7 +8,7 @@ index ca88c22..40a5edd 100644
 +#include "core/crypto/crypto_core.h"
 +#endif
  #include "core/object/script_language.h"
-@@ -632,2 +635,39 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
+@@ -643,2 +646,39 @@ FileAccessPack::FileAccessPack(const String &p_path, const PackedData::PackedFil
  
 +#ifdef FORTRESSGD_SIGN_PACKS
 +	// A -sig template verified the index signature when it opened the pack, so
@@ -42,7 +42,7 @@ index ca88c22..40a5edd 100644
 +		if (!fgd_ok || memcmp(fgd_md5, pf.md5, 16) != 0) {
 +			// Every read on this file then fails instead of returning tampered data.
 +			f = Ref<FileAccess>();
-+			ERR_FAIL_MSG(vformat(R"(File "%s" does not match the signed index of pack "%s".)", p_path, pf.pack));
++			ERR_FAIL_MSG(vformat(fortressgd_msg(FGD_MSG_SIGNED_MD5), p_path, pf.pack));
 +		}
 +	}
 +#endif

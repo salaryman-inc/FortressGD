@@ -7,7 +7,6 @@ from fortressgd.core.kdf import hkdf_sha256
 from fortressgd.core.secret import SECRET_BYTES
 
 SIG_INFO = b"fortressgd.pack.ed25519.v1"
-SIG_PREFIX = b"fortressgd.pack.sig.v1"
 SIG_LEN = 64
 PUBKEY_LEN = 32
 # v3/v4 header: 6*u32 + file_base u64 + dir_offset u64 = 40, then 64 reserved.
@@ -54,8 +53,15 @@ def sign_index(
     godot_tag: str,
     dialect_seed: bytes | None = None,
 ) -> bytes:
+    """Sign the pack directory bytes as they are, with no prefix.
+
+    The signing key is derived for pack directories alone (SIG_INFO), so the key
+    itself separates this use from any other. v1 signed a fixed text prefix plus
+    the directory, and the template had to hold that prefix, which named the tool
+    in every template (#20).
+    """
     seed, _pk = keypair_for_secret(secret, godot_tag, dialect_seed)
-    return ed25519.sign(seed, SIG_PREFIX + index_bytes)
+    return ed25519.sign(seed, index_bytes)
 
 
 def verify_index(index_bytes: bytes, signature: bytes, public_key: bytes) -> bool:
@@ -63,7 +69,7 @@ def verify_index(index_bytes: bytes, signature: bytes, public_key: bytes) -> boo
         return False
     if signature == b"\x00" * SIG_LEN:
         return False
-    return ed25519.verify(public_key, SIG_PREFIX + index_bytes, signature)
+    return ed25519.verify(public_key, index_bytes, signature)
 
 
 def reserved_offset(pck_start: int, version: int) -> int:
