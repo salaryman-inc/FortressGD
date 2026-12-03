@@ -236,6 +236,33 @@ def _production_mangle(cfg: dict[str, Any]) -> bool:
     return bool(production.get("mangle_scripts", False))
 
 
+def _production_minify_shaders(cfg: dict[str, Any]) -> bool:
+    production = cfg.get("production") or {}
+    return bool(production.get("minify_shaders", False))
+
+
+def minified_shader_files(root: Path) -> dict[Path, tuple[bytes, bytes]]:
+    """{path: (original bytes, minified bytes)} for every project shader the
+    minifier changes. Reads only; the caller writes and restores. Fails on the
+    first shader that is not UTF-8 or has unbalanced comments, before any write."""
+    from fortressgd.core.shader_minify import ShaderMinifyError, iter_shader_files, minify_shader
+
+    out: dict[Path, tuple[bytes, bytes]] = {}
+    for path in iter_shader_files(root):
+        rel = path.resolve().relative_to(root.resolve()).as_posix()
+        original = path.read_bytes()
+        try:
+            text = original.decode("utf-8")
+            minified = minify_shader(text).encode("utf-8")
+        except UnicodeDecodeError:
+            raise UserError("cannot minify shader {0}: not UTF-8".format(rel), NEXT_EXPORT)
+        except ShaderMinifyError as exc:
+            raise UserError("cannot minify shader {0}: {1}".format(rel, exc), NEXT_EXPORT)
+        if minified != original:
+            out[path] = (original, minified)
+    return out
+
+
 def _production_sign_packs(cfg: dict[str, Any]) -> bool:
     production = cfg.get("production") or {}
     return bool(production.get("sign_packs", False))
@@ -476,6 +503,13 @@ def export_preset(
         child_env["XDG_CACHE_HOME"] = str(editor_cache_home(binary, cache))
 
     mangle_on = _production_mangle(cfg)
+    # Shaders ship as text; with minify_shaders they ship without comments or
+    # spacing (#32). Rewritten on disk for Godot's run and restored after it, as
+    # the mangled scripts are. Read and checked here, before the mangler writes
+    # anything, so a bad shader leaves every file as it was.
+    minify_on = _production_minify_shaders(cfg)
+    shader_rewrites = minified_shader_files(root) if minify_on else {}
+    shader_backups: dict[Path, bytes] = {}
     warnings: list[str] = []
     if dotnet_warning:
         warnings.append(dotnet_warning[len("warning: "):])
@@ -507,6 +541,8 @@ def export_preset(
                 script_backups[path] = original_src
                 path.write_text(text, encoding="utf-8")
         child_env["FORTRESSGD_CLI_EXPORT"] = "1"
+    if minify_on:
+        child_env["FORTRESSGD_CLI_EXPORT"] = "1"
 
     if output_file is not None:
         # Godot's headless export fails with "The given export path doesn't exist"
@@ -515,6 +551,9 @@ def export_preset(
 
     presets_path.write_text(modified, encoding="utf-8")
     try:
+        for path, (original_bytes, minified_bytes) in shader_rewrites.items():
+            shader_backups[path] = original_bytes
+            path.write_bytes(minified_bytes)
         proc = subprocess.run(cmd, cwd=str(root), env=child_env, capture_output=True, text=True)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -526,6 +565,8 @@ def export_preset(
         presets_path.write_text(original, encoding="utf-8")
         for path, original_src in script_backups.items():
             path.write_text(original_src, encoding="utf-8")
+        for path, original_bytes in shader_backups.items():
+            path.write_bytes(original_bytes)
         if cred_existed and cred_backup is not None:
             cred_path.parent.mkdir(parents=True, exist_ok=True)
             cred_path.write_bytes(cred_backup)
@@ -604,6 +645,8 @@ def export_preset(
         "dialect": "1" if use_dialect else "0",
         "export_mode": "export-pack" if use_dialect else "export-release",
         "mangle_scripts": "1" if mangle_on else "0",
+        "minify_shaders": "1" if minify_on else "0",
+        "shaders_minified": len(shader_rewrites),
         "source_map": map_file,
         "mangle_summary": mangle_summary,
         "verify": verify_line,

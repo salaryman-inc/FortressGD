@@ -17,7 +17,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 **Export hygiene**
 
 - Production presets skip GDScript **text**, C# source files, .NET `.pdb` symbols, DCC work files, plugin internals, and source maps unless you allowlist a path
-- **Shaders:** Godot ships `.gdshader` / `.gdshaderinc` as plain text. `verify` fails if a packed shader still contains `//` or `/* */` comments; strip them before release, or list the path in `[filters].include` to accept it. FortressGD does not minify shaders yet
+- **Shaders:** Godot ships `.gdshader` / `.gdshaderinc` as text, since the runtime compiles them. `verify` fails if a packed shader still contains `//` or `/* */` comments. Turn on `[production].minify_shaders` and export strips comments, indentation and needless spaces (your files are left as they are), or list the path in `[filters].include` to accept it. Identifiers are not renamed, and shader code embedded in scenes and resources is not minified or checked yet
 - **C# projects are not supported yet.** `doctor` and `export` refuse a Godot .NET project (a `*.csproj` at the root, or `.godot/mono`). FortressGD templates have no .NET module, so C# scripts would not run; the managed assemblies ship outside the encrypted, signed pack; and they decompile to near-original C#. Support is tracked in [#44](https://github.com/salaryman-inc/FortressGD/issues/44); see also [`THREAT_MODEL.md`](THREAT_MODEL.md)
 - Official-editor workflow: add the `fortressgd_production` feature tag and export as usual
 - `fortressgd verify` lists packed paths and fails CI if excluded files leaked. It also fails on bytes that must not ship: the secret or a key derived from it, and on protected builds strings naming FortressGD, the stock strings KeyDot searches for, and a stock pack header in a dialect build. `--executable PATH` scans the game executable too
@@ -74,7 +74,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Derive the PCK AES key (`FGD-KDF-1`) instead of embedding the raw blob
 - Optionally change pack magic and index layout per project secret
 - Strip source (`.gd` text, `.cs`, DCC files, source maps) from Release
-- Optionally mangle GDScript identifiers at export
+- Optionally mangle GDScript identifiers and minify shaders at export
 - Fail export or CI when the artifact is still a recoverable project
 
 **Does not**
@@ -86,6 +86,17 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Replace a server for secrets or anti-cheat
 
 A debugger can still dump decrypted resources from a running client. That is accepted and written down in [`THREAT_MODEL.md`](THREAT_MODEL.md).
+
+**What ships, and in what form** (production preset; "encrypted" once `export` uses the derived key, Phase 2 on)
+
+| Project files | In the release pack |
+|---|---|
+| GDScript (`.gd`) | Bytecode only, encrypted; text is excluded. Identifiers renamed with `mangle_scripts`. |
+| Shaders (`.gdshader`, `.gdshaderinc`) | Text, encrypted: Godot compiles shaders at runtime. Without comments or spacing with `minify_shaders`; otherwise `verify` fails on a comment. Names stay. |
+| Scenes and resources (`.tscn`, `.tres`), imported assets | As Godot exports them; encrypted where the Encryption Include Filters match (`*` when you leave it empty). Shader code embedded in a scene or resource is not minified. |
+| `project.binary` | Encrypted: `fortressgd export` adds it to a narrower Encryption Include Filters. |
+| C# (`.cs`, assemblies) | Not supported: `doctor` and `export` refuse a .NET project ([#44](https://github.com/salaryman-inc/FortressGD/issues/44)). |
+| DCC work files, source maps, `addons/fortressgd/` | Not packed. |
 
 ---
 
@@ -327,6 +338,7 @@ allow_dotnet_unprotected = false
 dialect = true
 key_epoch = 0
 mangle_scripts = true
+minify_shaders = false
 nameless_bytecode = false
 sign_packs = false
 verify_on_export = true
@@ -358,6 +370,7 @@ cache_dir = "~/.cache/fortressgd"
 | `production.allow_dotnet_unprotected` | Keep false (the default when absent). `doctor` and `export` refuse a .NET project unless it is true; with true they warn and continue. Set it only for a project that is detected as .NET but does not rely on C#, such as a leftover `.godot/mono` folder, or if you accept the gaps listed in [#44](https://github.com/salaryman-inc/FortressGD/issues/44). |
 | `production.dialect` | Per-secret pack magic + index layout. |
 | `production.mangle_scripts` | Rename identifiers and strip debug statements. |
+| `production.minify_shaders` | Pack `.gdshader` / `.gdshaderinc` without comments, indentation, blank lines or needless spaces. Line breaks, directives and names stay. Off by default. A shader with an unterminated `/*` fails the export. See DESIGN.md §9.1. |
 | `production.nameless_bytecode` | Omit stock `.gdc` debug name tables. |
 | `production.sign_packs` | Ed25519 signature over the pack index. |
 | `production.key_epoch` | Integer, default `0`. Changes only the pack AES key; the pack format, signing key and mangled names stay the same. Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. |

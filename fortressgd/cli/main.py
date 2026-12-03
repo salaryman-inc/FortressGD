@@ -311,6 +311,9 @@ def cmd_export(args: argparse.Namespace) -> int:
     )
     if result.get("mangle_summary"):
         sys.stdout.write(result["mangle_summary"] + "\n")
+    if result.get("minify_shaders") == "1":
+        count = result.get("shaders_minified", 0)
+        sys.stdout.write("minified {0} shader{1}\n".format(count, "" if count == 1 else "s"))
     if result.get("verify"):
         sys.stdout.write(result["verify"] + "\n")
     return 0

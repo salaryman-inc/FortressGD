@@ -18,7 +18,7 @@ Optional extras the default suite skips:
 
 | Variable | Needs | Runs |
 |---|---|---|
-| `FORTRESSGD_GODOT_TESTS=1` | Godot 4.6.2 / 4.7.2 (`GODOT=/path/to/godot`) | The GDScript mangler against the golden corpus |
+| `FORTRESSGD_GODOT_TESTS=1` | Godot 4.6.2 / 4.7.2 (`GODOT=/path/to/godot`) | The GDScript mangler and shader minifier against their golden corpora; minified shaders compiled under Godot |
 | `FORTRESSGD_DOCKER_TESTS=1` | Docker | A build of the template image |
 | `FORTRESSGD_UNPACKER_TESTS=1` | KeyDot and a protected `.exe` (see [`docs/ci.md`](docs/ci.md)) | The KeyDot regression test |
 
