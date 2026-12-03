@@ -100,7 +100,7 @@ python3 tests/run.py
 
 Set `FORTRESSGD_PROTECTED_EXE` to the protected `game.exe`, and `FORTRESSGD_PROTECTED_PCK` to its `game.pck` (it defaults to `game.pck` next to the exe). KeyDot prints a 32-byte "key" whenever its pattern scan lands somewhere, even on unrelated bytes, so the test does not count output as a recovery. It tries every 64-hex value KeyDot prints against the pack's encrypted directory, whose plaintext MD5 shows whether a key is right. The test fails only if one of them decrypts it. It also fails if KeyDot printed nothing or the pack directory is not encrypted, because then the check proves nothing. Absence of the binary must not fail the default test run.
 
-## Mangler parity (optional, needs Godot)
+## Mangler and shader minifier parity (optional, needs Godot)
 
 `tests/mangle_corpus/` holds golden cases for the GDScript mangler, which exists in Python (`fortressgd/core/mangle.py`, CLI exports) and GDScript (`fortressgd/plugin/addons/fortressgd/mangle.gd`, editor exports). `python3 tests/run.py` always checks the Python side. To check the GDScript side on the same cases, run with a Godot 4.6.2 / 4.7.2 binary:
 
@@ -112,13 +112,15 @@ python3 tests/run.py
 
 See [`tests/mangle_corpus/README.md`](../tests/mangle_corpus/README.md) for adding cases.
 
+The shader minifier exists twice the same way (`fortressgd/core/shader_minify.py` and `shader_minify.gd`); `tests/shader_corpus/` holds both to the same output. With `FORTRESSGD_GODOT_TESTS=1`, `tests/test_shader_minify.py` also compiles the corpus shaders before and after minifying (headless Godot's dummy renderer runs the real shader compiler) and requires the same uniforms, and runs an editor export to check the plugin packs minified shaders. To add a case, put a `.gdshader` or `.gdshaderinc` in `tests/shader_corpus/`, run `python3 tests/shader_corpus/regen.py` and read the generated `.expected` file.
+
 ## CI for this repository
 
 `.github/workflows/ci.yml` runs on every push and pull request:
 
 - `python3 tests/run.py` on Python 3.9 (in the official `python:3.9` image, since `setup-python` no longer ships it for current runners), 3.11, 3.13 and 3.14, plus once with `cryptography` installed. This includes `git apply --check` of every patch series against the upstream Godot tag.
 - A wheel and sdist build, installed outside the checkout, that must run `init`, `secret generate` and `doctor` and ship the plugin, patches and Docker files.
-- The GDScript mangler under the official Godot 4.6.2 and 4.7.2 editors against `tests/mangle_corpus/`.
+- The GDScript mangler under the official Godot 4.6.2 and 4.7.2 editors against `tests/mangle_corpus/`, and the GDScript shader minifier against `tests/shader_corpus/`, with a compile check of the minified shaders and an editor export.
 - The shard reassembly from the engine patch compiled with g++, clang++ and MinGW at `-O2` and `-O3`; the job fails if any bytes of the pack key or the secret reach an object file (DESIGN.md §5.2). The same job compiles the engine's Ed25519 verifier and the shared export editor's `FORTRESSGD_PACK_PARAMS` reader and checks them against the Python side.
 
 `.github/workflows/e2e.yml` compiles Godot, so it runs weekly, on demand, and on pushes to `main` that touch the patches, the Docker build, the generator or the export code. Every build is its own job, so a run takes about as long as its slowest build (about 45–55 minutes). The toolchain image comes from an `actions/cache` entry keyed by its hash, so it is built once per `Dockerfile.templates` change rather than in every job. For each supported tag it:

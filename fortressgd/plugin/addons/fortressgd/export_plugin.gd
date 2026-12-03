@@ -3,10 +3,13 @@ extends EditorExportPlugin
 ## Production export: skip DESIGN.md §6.3 excludes when feature tag fortressgd_production is set.
 ## When [production].mangle_scripts is true, run the mangler (core/mangle.py on CLI export
 ## via FORTRESSGD_CLI_EXPORT; otherwise mangle.gd in the editor) before bytecode remap.
+## When [production].minify_shaders is true, pack shaders minified (shader_minify.gd;
+## CLI export minifies them on disk with core/shader_minify.py instead).
 
 const FGDConfig := preload("res://addons/fortressgd/config.gd")
 const FGDFilters := preload("res://addons/fortressgd/filters.gd")
 const FGDMangle := preload("res://addons/fortressgd/mangle.gd")
+const FGDShader := preload("res://addons/fortressgd/shader_minify.gd")
 
 # Godot sorts export plugins by name and stops at the first one that skips a file
 # or remaps it. Its GDScript plugin ("GDScript") remaps every *.gd to bytecode, so
@@ -28,6 +31,7 @@ var _mangle_backups: Dictionary = {}
 var _mangle_mapping: Dictionary = {}
 var _mangle_export_path: String = ""
 var _mangle_secret_hash: String = ""
+var _minify_shaders: bool = false
 
 
 func _init(late := false) -> void:
@@ -50,6 +54,7 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 	_mangle_mapping = {}
 	_mangle_export_path = path
 	_mangle_secret_hash = ""
+	_minify_shaders = false
 	var result: Dictionary = FGDConfig.load_project_toml()
 	if not result.get("ok", false):
 		# Fail closed on production presets: exporting without the config would skip
@@ -74,11 +79,13 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 	var production: Variant = data.get("production", {})
 	if typeof(production) != TYPE_DICTIONARY:
 		return
+	# CLI export already applied core/mangle.py and core/shader_minify.py on disk.
+	var cli_export := OS.get_environment("FORTRESSGD_CLI_EXPORT") == "1"
+	_minify_shaders = bool(production.get("minify_shaders", false)) and not cli_export
 	_mangle_enabled = bool(production.get("mangle_scripts", false))
 	if not _mangle_enabled:
 		return
-	# CLI export already applied core/mangle.py; do not double-mangle.
-	if OS.get_environment("FORTRESSGD_CLI_EXPORT") == "1":
+	if cli_export:
 		return
 	var hex_secret := _load_secret_hex()
 	if hex_secret == "":
@@ -111,6 +118,33 @@ func _export_file(path: String, type: String, features: PackedStringArray) -> vo
 		return
 	if FGDFilters.should_skip_before_bytecode(path, _include, _exclude):
 		skip()
+		return
+	if _minify_shaders and FGDShader.is_shader_path(path):
+		_export_minified_shader(path)
+
+
+## Packs the minified text under the same path. With remap false Godot stores
+## these bytes in place of the file and applies the preset's encryption filters
+## to them (editor/export/editor_export_platform.cpp); the source is not touched.
+func _export_minified_shader(path: String) -> void:
+	var source := FileAccess.get_file_as_bytes(path)
+	var text := source.get_string_from_utf8()
+	var body := source
+	if body.size() >= 3 and body[0] == 0xEF and body[1] == 0xBB and body[2] == 0xBF:
+		body = body.slice(3)
+	if FileAccess.get_open_error() != OK or text.trim_prefix(char(0xFEFF)).to_utf8_buffer() != body:
+		push_error("FortressGD: cannot minify shader %s: not UTF-8" % path)
+		_mangle_abort = true
+		skip()
+		return
+	var result: Dictionary = FGDShader.minify(text)
+	if not result.get("ok", false):
+		push_error("FortressGD: cannot minify shader %s: %s" % [path, str(result.get("error", ""))])
+		_mangle_abort = true
+		skip()
+		return
+	add_file(path, str(result["text"]).to_utf8_buffer(), false)
+	skip()
 
 
 func _export_end() -> void:

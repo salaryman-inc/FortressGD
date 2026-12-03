@@ -270,6 +270,7 @@ allow_dotnet_unprotected = false  # .NET projects are refused unless true (§6.3
 dialect = true
 key_epoch = 0                # bump per release line for a new pack key (§5.2)
 mangle_scripts = true
+minify_shaders = false       # opt-in; see §9.1
 nameless_bytecode = false    # opt-in; see §8.4
 sign_packs = false           # opt-in; needs the -sig template (§8.4)
 verify_on_export = true
@@ -451,6 +452,20 @@ Document in `docs/agent-rules.md` for AI coding agents:
 
 With `nameless_bytecode` on (§8.4), packed bytecode drops the stock symbol and line tables, so stock decompilers lose names even without mangling. The names the engine needs move to the `FGDN` block, so a FortressGD-aware decompiler still reads them; only mangling removes names.
 
+### 9.1 Shader minifying (#32)
+
+Godot has no compiled form for `.gdshader` and `.gdshaderinc`: the runtime compiles the text, so it ships. `verify` fails on a packed shader that still has a comment (§10, 5c). With `[production].minify_shaders = true` export removes them:
+
+- Comments, indentation, blank lines and every space between tokens that Godot's tokenizer does not need (`a - -1` keeps its space, `a = b` loses both). Comments are removed with the rules of Godot's `CommentRemover` (`servers/rendering/shader_preprocessor.cpp`): a `"` toggles a quoted span in which `//` and `/*` are text, and a block comment leaves only its newlines.
+- Line breaks stay. Godot expands macros one line at a time, at most 50 passes per line, and a function-like macro takes its arguments from the rest of its line, so joining lines could change or break expansion.
+- Directive lines (`#define`, `#include`, `#if`…) and their `\`-newline continuations stay as written, apart from leading and trailing spaces: spacing in a macro body or include path can matter (`#define A (x)` is not `#define A(x)`).
+- An unterminated `/*`, a stray `*/` or a shader that is not UTF-8 fails the export with the file and line, as it would fail in Godot.
+- Every shader in the project is minified, addons included; only `addons/fortressgd/` is skipped.
+
+`fortressgd export` (`core/shader_minify.py`) rewrites the shaders on disk for Godot's run and restores them byte for byte afterwards, as it does mangled scripts, and sets `FORTRESSGD_CLI_EXPORT` so the plugin does not repeat the work. An editor export (`shader_minify.gd`) leaves the files alone: the plugin reads each shader in `_export_file`, passes the minified text to `add_file` under the same path and skips the original, so Godot packs it with the preset's encryption filters. `tests/shader_corpus` holds the two minifiers to the same output. CI's Godot job compiles the corpus before and after minifying with the dummy renderer, which runs the real preprocessor and compiler, and requires the same uniforms (names, types, hints), then checks that an editor export packs the minified text.
+
+Not covered yet: identifiers are not renamed, so descriptive local and function names still ship (`uniform` names must stay, since scripts and materials set them by string); shader code embedded in `.tscn` / `.tres` (`Shader` sub-resources) and visual shaders are neither minified nor checked.
+
 ---
 
 ## 10. Verify
@@ -472,6 +487,7 @@ Checks:
    - `stock-magic`: a stock `GDPC` header (magic, format 2–4, major 4) in a dialect build, even one too damaged for check 2 to open. There is no `GDSC` check: nameless bytecode keeps the stock magic, and unencrypted bytecode already fails 5a.
 
    It reads only the bytes as shipped; encrypted bodies are not decrypted for it. Every pattern is at least 8 bytes, so ciphertext does not match by chance. One pass of a literal alternation takes about 7–8 s per GiB in CPython. `export` scans the pack it verifies, and the executable next to it when the pack is a separate file (an embedded pack's executable is the artifact, scanned whole). e2e passes `--executable` for every protected build it verifies, so each template the workflow builds is held to this.
+5c. `shader-source`: a packed `.gdshader` or `.gdshaderinc` whose text still has a `//` or `/* */` comment outside quotes (encrypted bodies are decrypted for this check). `[filters].include` exempts a path; `minify_shaders` (§9.1) removes the comments at export.
 6. Optional: run pinned KeyDot/GDRE binaries from `unpackers.lock.json` in a sandbox when `FORTRESSGD_UNPACKER_TESTS=1`. Failure of those tools to recover the project is a **pass**.
 
 Do not vendor unpacker binaries in the default clone. Document how CI obtains them.

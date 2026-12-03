@@ -17,6 +17,9 @@ that `verify` can read, like a real export would:
 Environment switches (set by the test before running `fortressgd export`):
 
 - FGD_STUB_FILES: comma-separated packed paths (default "main.tscn,main.gdc").
+  A listed shader (.gdshader, .gdshaderinc) that exists in the project is packed
+  with its contents on disk at export time, encrypted with the pack key, as Godot
+  packs shader text under the "*" encryption filter export sets.
 - FGD_STUB_SIBLING=1: write a pack-less executable at the output path and the
   pack next to it as <stem>.pck (non-embedded Linux/Windows export).
 - FGD_STUB_NO_ARTIFACT=1: write nothing.
@@ -31,12 +34,13 @@ import sys
 from pathlib import Path
 
 from fortressgd.core.config import key_epoch, load_path
-from fortressgd.core.pack import PACK_DIR_ENCRYPTED
+from fortressgd.core.pack import PACK_DIR_ENCRYPTED, PACK_FILE_ENCRYPTED
 from fortressgd.core.pack_dialect import (
     PACK_PARAMS_ENV,
     dialect_key_for_secret,
     dialect_params_for_secret,
     encode_dialect_index,
+    encrypt_fae_directory,
     parse_pack_params,
 )
 from fortressgd.generator.dialect import STOCK_PACK_MAGIC
@@ -56,6 +60,9 @@ def _output_path(argv: list[str]) -> Path | None:
 
 
 def build_pack(root: Path, files: list[str]) -> bytes:
+    shaders = [
+        f for f in files if f.lower().endswith((".gdshader", ".gdshaderinc")) and (root / f).is_file()
+    ]
     cfg = load_path(root / ".fortressgd.toml")
     tag = concrete_godot_tag(str(cfg["godot"]))
     secret = secret_bytes_from_hex(read_secret_file(root / ".fortressgd.secret"))
@@ -63,6 +70,8 @@ def build_pack(root: Path, files: list[str]) -> bytes:
     # Like Godot: encrypt with GODOT_SCRIPT_ENCRYPTION_KEY, which fortressgd export sets.
     env_key = os.environ.get("GODOT_SCRIPT_ENCRYPTION_KEY", "")
     key = bytes.fromhex(env_key) if env_key else dialect_key_for_secret(secret, tag, key_epoch=epoch)
+    contents = {f: encrypt_fae_directory((root / f).read_bytes(), key, bytes(16)) for f in shaders}
+    file_flags = {f: PACK_FILE_ENCRYPTED for f in shaders}
     if (cfg.get("production") or {}).get("dialect", False):
         if os.environ.get("FGD_STUB_BAKED_DIALECT") == "1":
             magic, perm, _derived = dialect_params_for_secret(secret, tag, key_epoch=epoch)
@@ -71,8 +80,11 @@ def build_pack(root: Path, files: list[str]) -> bytes:
         else:
             magic, perm = parse_pack_params(os.environ.get(PACK_PARAMS_ENV))
         if magic != STOCK_PACK_MAGIC:
-            return encode_dialect_index(files, magic=magic, perm=perm, flags=PACK_DIR_ENCRYPTED, aes_key=key)
-    return make_gdpc(files, flags=PACK_DIR_ENCRYPTED, aes_key=key)
+            return encode_dialect_index(
+                files, magic=magic, perm=perm, flags=PACK_DIR_ENCRYPTED, aes_key=key,
+                contents=contents, file_flags=file_flags,
+            )
+    return make_gdpc(files, flags=PACK_DIR_ENCRYPTED, aes_key=key, contents=contents, file_flags=file_flags)
 
 
 def write_artifact(argv: list[str]) -> None:

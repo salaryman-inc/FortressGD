@@ -21,6 +21,7 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
             "dialect",
             "key_epoch",
             "mangle_scripts",
+            "minify_shaders",
             "nameless_bytecode",
             "sign_packs",
             "verify_on_export",
