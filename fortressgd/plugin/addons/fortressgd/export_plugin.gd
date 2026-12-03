@@ -157,6 +157,10 @@ func _export_end() -> void:
 		# fortressgd export fails on the missing artifact instead.
 		push_error("FortressGD: refusing export artifact after mangle abort")
 		FGDMangle.refuse_export_artifact(_mangle_export_path)
+		# An abort after mangling (a shader that cannot be minified) still puts
+		# the scripts back.
+		if _mangle_applied:
+			FGDMangle.restore(_mangle_backups)
 		_mangle_abort = false
 		_mangle_applied = false
 		_mangle_backups = {}
