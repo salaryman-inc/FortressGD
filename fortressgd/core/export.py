@@ -28,9 +28,8 @@ from fortressgd.core.mangle import (
 )
 from fortressgd.core.project import (
     CONFIG_NAME,
-    DOTNET_WARNING,
     PLUGIN_NOT_ENABLED,
-    is_dotnet_project,
+    check_dotnet_project,
     plugin_enabled,
     require_godot_root,
 )
@@ -348,6 +347,9 @@ def export_preset(
         # Without it the pack would carry addons/fortressgd/ and leftover sources.
         raise UserError(PLUGIN_NOT_ENABLED, NEXT_INIT)
     cfg = load_project_config(root)
+    # Before the secret, the presets or the templates: a .NET game exported with
+    # these templates would not run its C# (#44).
+    dotnet_warning = check_dotnet_project(root, cfg)
     godot_ver = concrete_godot_tag(str(cfg["godot"]))
     use_dialect = _production_dialect(cfg)
     hex_secret = load_secret_hex(secret_file=secret_file, environ=env, cwd=root)
@@ -466,8 +468,8 @@ def export_preset(
 
     mangle_on = _production_mangle(cfg)
     warnings: list[str] = []
-    if is_dotnet_project(root):
-        warnings.append(DOTNET_WARNING[len("warning: "):])
+    if dotnet_warning:
+        warnings.append(dotnet_warning[len("warning: "):])
     script_backups: dict[Path, str] = {}
     identifier_map: dict[str, str] = {}
     if mangle_on:

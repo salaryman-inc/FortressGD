@@ -17,6 +17,7 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
     "root": frozenset({"schema", "godot"}),
     "production": frozenset(
         {
+            "allow_dotnet_unprotected",
             "dialect",
             "key_epoch",
             "mangle_scripts",

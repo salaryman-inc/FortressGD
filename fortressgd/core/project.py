@@ -174,17 +174,49 @@ def plugin_diff(project_root: Path) -> tuple[str, list[str]]:
     return "match", []
 
 
+DOTNET_ISSUE_URL = "https://github.com/salaryman-inc/FortressGD/issues/44"
+DOTNET_ESCAPE_HATCH = "allow_dotnet_unprotected"
+DOTNET_GAPS = (
+    "FortressGD templates are built without Godot's .NET module, so C# scripts do not run; "
+    "the managed assemblies ship outside the encrypted, signed pack; and they decompile to "
+    "near-original C# (ILSpy, dnSpy)"
+)
 DOTNET_WARNING = (
-    "warning: .NET project: excluding .cs keeps source text out of the pack, but the "
-    "shipped managed assembly decompiles to near-original C# (ILSpy, dnSpy). FortressGD "
-    "does not obfuscate it. See THREAT_MODEL.md."
+    "warning: .NET project exported with [production].{0} = true: {1}. See {2}".format(
+        DOTNET_ESCAPE_HATCH, DOTNET_GAPS, DOTNET_ISSUE_URL
+    )
 )
 
 
-def is_dotnet_project(root: Path) -> bool:
-    """A *.csproj at the project root, or Godot's .godot/mono folder."""
+def dotnet_markers(root: Path) -> list[str]:
+    """What marks root as a Godot .NET project: *.csproj at the root, or .godot/mono."""
     root = Path(root)
-    return any(root.glob("*.csproj")) or (root / ".godot" / "mono").is_dir()
+    found = sorted(p.name for p in root.glob("*.csproj"))
+    if (root / ".godot" / "mono").is_dir():
+        found.append(".godot/mono")
+    return found
+
+
+def check_dotnet_project(root: Path, cfg: dict) -> str | None:
+    """
+    Refuse a .NET project until FortressGD supports one (#44). With
+    [production].allow_dotnet_unprotected = true, return the warning to print instead.
+    Returns None for a project that is not .NET.
+    """
+    markers = dotnet_markers(root)
+    if not markers:
+        return None
+    production = cfg.get("production") or {}
+    if production.get(DOTNET_ESCAPE_HATCH, False) is True:
+        return DOTNET_WARNING
+    raise UserError(
+        ".NET project (found {0}): FortressGD cannot export it yet. {1}. See {2}".format(
+            ", ".join(markers), DOTNET_GAPS, DOTNET_ISSUE_URL
+        ),
+        "set {0} = true under [production] in {1} to accept these gaps and export anyway".format(
+            DOTNET_ESCAPE_HATCH, CONFIG_NAME
+        ),
+    )
 
 
 def doctor_project(
@@ -211,6 +243,7 @@ def doctor_project(
             ),
             NEXT_DOCTOR,
         )
+    dotnet_warning = check_dotnet_project(root, cfg)
     pstatus, pdetails = plugin_diff(root)
     secret = secret_status(secret_file=secret_file, environ=environ, cwd=root)
     warnings: list[str] = []
@@ -234,8 +267,8 @@ def doctor_project(
         )
     if secret["state"] == "present":
         _check_secret_hygiene(secret, secret_file=secret_file, environ=environ, cwd=root)
-    if is_dotnet_project(root):
-        warnings.append(DOTNET_WARNING)
+    if dotnet_warning:
+        warnings.append(dotnet_warning)
     if secret["state"] == "missing":
         warnings.append(
             "warning: secret missing\nRun: {0}".format(NEXT_SECRET)
