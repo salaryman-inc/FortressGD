@@ -637,7 +637,7 @@ Outputs, all build artifacts that are never committed:
 
 What changes per build:
 
-1. **Key routine.** The pack key FGD-KDF-1(secret, salt) is split into 3–8 pieces of random sizes. Each piece is stored after a random chain of invertible byte or word operations (XOR, add, rotate, byte permutation, a per-build substitution table). Each operation in the chain is emitted in one of several equivalent C++ forms, also chosen from the code seed (`fortressgd/generator/emit.py`): the loop may run forwards, backwards or two at a time, an XOR or add may use an equal arithmetic expression, a rotate its two operand orders. The form changes only the instructions the operation compiles to, never what it computes, so the same operation on a piece of the same length no longer shares machine code across builds unless both also drew the same form. `fgd_derive_key` undoes the chain in a generated order. The pieces live in separately named arrays across several functions, among decoy arrays of the same sizes, which feed decoy computations into a volatile sink.
+1. **Key routine.** The pack key FGD-KDF-1(secret, salt) is split into 3–8 pieces of random sizes. Each piece is stored after a random chain of invertible byte or word operations (XOR, add, rotate, byte permutation, a per-build substitution table). Each operation in the chain is emitted in one of several equivalent C++ forms, also chosen from the code seed (`fortressgd/generator/emit.py`): the loop may run forwards, backwards or two at a time, an XOR or add may use an equal arithmetic expression, a rotate its two operand orders. The form changes only the instructions the operation compiles to, never what it computes, so the same operation on a piece of the same length no longer shares machine code across builds unless both also drew the same form. The copy that loads a piece's stored bytes is written out one byte per statement, in an order drawn from the code seed (generator v4): the loads are volatile, so the compiler keeps that order, and two pieces of the same length share at most a few of those instructions. `fgd_derive_key` undoes the chain in a generated order. The pieces live in separately named arrays across several functions, among decoy arrays of the same sizes, which feed decoy computations into a volatile sink.
 2. **Encoded parameters.** Magic, index permutation, opcode tables and public key are no longer plain arrays. Each one is stored encoded the same way and decoded by its own generated routine. The opcode tables are decoded once at startup into a heap table, so the VM dispatch cost is unchanged.
 3. **Layout.** Function order, array order, sizes of padding and decoys, the operation chain and the C++ form of each operation all come from the code seed.
 
@@ -695,7 +695,7 @@ Images:
 - Each CLI release pins the digests (`@sha256:`) of its images and refuses any other digest unless the user passes `--image` explicitly.
 - Building the image from source with the same Dockerfile stays supported (`templates build --from-source`), for users who will not run prebuilt toolchains.
 
-Naming and cache: template names and the CI cache key gain the generator version, for example `-g3`. A template from one generator version never reuses another version's cache entry, in either direction.
+Naming and cache: template names and the CI cache key gain the generator version, for example `-g4`. A template from one generator version never reuses another version's cache entry, in either direction.
 
 **Implementation (step 3).**
 

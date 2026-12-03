@@ -237,7 +237,7 @@ jobs:
           template() {
             # The cached Linux template for a secret file and epoch suffix ("" or "-e1").
             sh="$(python3 -c 'import sys; from fortressgd.core.kdf import secret_hash; from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex; from pathlib import Path; print(secret_hash(secret_bytes_from_hex(read_secret_file(Path(sys.argv[1])))))' "$1")"
-            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g3$2" ! -name '*.manifest.json' | grep . | head -n 1
+            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g4$2" ! -name '*.manifest.json' | grep . | head -n 1
           }
           a="$(template "$PROJ/.fortressgd.secret" "")"
           b="$(template "$RUNNER_TEMP/second.secret" "")"

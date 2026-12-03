@@ -25,7 +25,9 @@ from fortressgd.core.secret import SECRET_BYTES
 # dialect.GENERATOR_VERSION, which versions the v1 data header's layout.
 # v3: each operation is emitted in a seed-chosen form (DESIGN.md §18.3), so the
 # stream draws more per op and every routine changes; v2 caches must not be reused.
-CODEGEN_VERSION = 3
+# v4: the copy that loads each value's encoded bytes runs in a seed-chosen byte
+# order instead of one of three loop shapes, two of which compiled the same.
+CODEGEN_VERSION = 4
 
 _CODEGEN_PREFIX = "fortressgd.codegen.v{0}".format(CODEGEN_VERSION).encode("ascii")
 _SEED_LEN = 32
