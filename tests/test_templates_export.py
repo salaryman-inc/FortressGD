@@ -476,14 +476,36 @@ class TemplatesExportCliTests(unittest.TestCase):
                 self.assertFalse(Path(str(root.resolve()) + ".fortressgd.map.json").exists())
 
 
-    def test_export_warns_on_dotnet_project(self) -> None:
+    def test_export_refuses_dotnet_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp)
             self._set_dialect(root, False)
             (root / ".godot" / "mono").mkdir(parents=True)
+            presets = (root / "export_presets.cfg").read_text(encoding="utf-8")
+            proc = self._export_with_stub(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("error: .NET project (found .godot/mono)", proc.stderr)
+            self.assertIn("issues/44", proc.stderr)
+            self.assertIn("allow_dotnet_unprotected = true", proc.stderr)
+            # Refused before anything is touched: Godot never ran, presets unchanged.
+            self.assertFalse((root / "godot-env.json").exists(), "stub godot must not run")
+            self.assertEqual((root / "export_presets.cfg").read_text(encoding="utf-8"), presets)
+
+    def test_export_warns_on_dotnet_project_with_escape_hatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            self._set_dialect(root, False)
+            toml = root / ".fortressgd.toml"
+            toml.write_text(
+                toml.read_text(encoding="utf-8").replace(
+                    "allow_dotnet_unprotected = false", "allow_dotnet_unprotected = true"
+                ),
+                encoding="utf-8",
+            )
+            (root / ".godot" / "mono").mkdir(parents=True)
             proc = self._export_with_stub(root)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertIn("warning: .NET project", proc.stderr)
+            self.assertIn("warning: .NET project exported with [production].allow_dotnet_unprotected = true", proc.stderr)
 
 
 class DescribeExitTests(unittest.TestCase):

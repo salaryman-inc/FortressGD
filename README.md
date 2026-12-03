@@ -18,7 +18,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 
 - Production presets skip GDScript **text**, C# source files, .NET `.pdb` symbols, DCC work files, plugin internals, and source maps unless you allowlist a path
 - **Shaders:** Godot ships `.gdshader` / `.gdshaderinc` as plain text. `verify` fails if a packed shader still contains `//` or `/* */` comments; strip them before release, or list the path in `[filters].include` to accept it. FortressGD does not minify shaders yet
-- **C# caveat:** a .NET game still ships its compiled assembly, which decompiles to near-original C#. FortressGD does not obfuscate it; `doctor` and `export` warn on .NET projects (see [`THREAT_MODEL.md`](THREAT_MODEL.md))
+- **C# projects are not supported yet.** `doctor` and `export` refuse a Godot .NET project (a `*.csproj` at the root, or `.godot/mono`). FortressGD templates have no .NET module, so C# scripts would not run; the managed assemblies ship outside the encrypted, signed pack; and they decompile to near-original C#. Support is tracked in [#44](https://github.com/salaryman-inc/FortressGD/issues/44); see also [`THREAT_MODEL.md`](THREAT_MODEL.md)
 - Official-editor workflow: add the `fortressgd_production` feature tag and export as usual
 - `fortressgd verify` lists packed paths and fails CI if excluded files leaked
 
@@ -323,6 +323,7 @@ schema = 1
 godot = "4.6.2"
 
 [production]
+allow_dotnet_unprotected = false
 dialect = true
 key_epoch = 0
 mangle_scripts = true
@@ -354,6 +355,7 @@ cache_dir = "~/.cache/fortressgd"
 |---|---|
 | `schema` | Config version. Must be `1`. |
 | `godot` | Engine tag: `4.6.2` or `4.7.2` (`4.7` / `4.7.x` are aliases for 4.7.2). `doctor` rejects tags without a patch folder. |
+| `production.allow_dotnet_unprotected` | Keep false (the default when absent). `doctor` and `export` refuse a .NET project unless it is true; with true they warn and continue. Set it only for a project that is detected as .NET but does not rely on C#, such as a leftover `.godot/mono` folder, or if you accept the gaps listed in [#44](https://github.com/salaryman-inc/FortressGD/issues/44). |
 | `production.dialect` | Per-secret pack magic + index layout. |
 | `production.mangle_scripts` | Rename identifiers and strip debug statements. |
 | `production.nameless_bytecode` | Omit stock `.gdc` debug name tables. |

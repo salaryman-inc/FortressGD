@@ -2,6 +2,7 @@ schema = 1
 godot = "4.6.2"
 
 [production]
+allow_dotnet_unprotected = false  # keep false; .NET projects are not supported yet (#44)
 dialect = true
 key_epoch = 0                # bump per release line for a new pack key; rebuild templates
 mangle_scripts = true

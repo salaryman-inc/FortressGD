@@ -265,6 +265,7 @@ schema = 1
 godot = "4.6.2"
 
 [production]
+allow_dotnet_unprotected = false  # .NET projects are refused unless true (§6.3, #44)
 dialect = true
 key_epoch = 0                # bump per release line for a new pack key (§5.2)
 mangle_scripts = true
@@ -308,7 +309,7 @@ When production export is on, the export plugin **forces** these excludes unless
 
 Godot sorts export plugins by name and gives a file to the next plugin only while none has skipped or remapped it. Its GDScript plugin (`GDScript`) remaps every `*.gd` to bytecode, so FortressGD registers two instances. `FortressGD` sorts before it and skips every excluded path, except a script that only the `*.gd` rule matches, which goes on to become bytecode. `GDScript.FortressGD` sorts after it and skips any `*.gd` that is still text (Text export mode, or a script Godot could not tokenize).
 
-Excluding `*.cs` only keeps the source text out. A .NET game still ships its managed assembly, which decompiles to near-original C#; FortressGD does not obfuscate it, and `doctor` / `export` warn about this on .NET projects.
+Excluding `*.cs` only keeps the source text out. A .NET game still ships its managed assembly, which decompiles to near-original C#; FortressGD does not obfuscate it. Until .NET support lands (#44), `doctor` and `export` refuse a .NET project (a `*.csproj` at the project root, or `.godot/mono`): the templates are built without `module_mono_enabled`, so its C# would not run, and its assemblies sit outside the pack, unencrypted and unsigned. `[production].allow_dotnet_unprotected = true` turns the refusal into a warning.
 
 If a C# project cannot run without `.cs` in the PCK on a given Godot version, `fortressgd doctor` must print that as a known limitation and refuse `exclude *.cs` rather than produce a broken game. Document the tested Godot versions where excluding `.cs` is safe.
 
