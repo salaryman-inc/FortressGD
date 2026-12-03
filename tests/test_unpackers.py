@@ -1,4 +1,24 @@
-"""Optional KeyDot fixture (FORTRESSGD_UNPACKER_TESTS=1). Absence of the binary is not a failure."""
+"""Optional regression tests against pinned stock unpackers (FORTRESSGD_UNPACKER_TESTS=1).
+
+testdata/fixtures/unpackers.lock.json pins each tool DESIGN.md §1 names. A test
+runs a tool only after checking the downloaded asset against its pinned sha256.
+Absent binaries or inputs skip; the default test run needs none of them.
+
+Every "the tool fails" test has a positive control: the same tool, run the same
+way on a vanilla export of the same project, must succeed. Otherwise a tool that
+crashed on startup would pass.
+
+Inputs (docs/ci.md):
+
+- FORTRESSGD_KEYDOT, FORTRESSGD_GDRE, FORTRESSGD_PCKEXPLORER: the downloaded
+  release asset (the .exe, or the .zip the binary comes in).
+- FORTRESSGD_VANILLA_PCK: the sample project exported by the official editor with
+  no FortressGD protection.
+- FORTRESSGD_PROTECTED_PCK: the derived-key (dialect = false) build's pack.
+- FORTRESSGD_DIALECT_PCK: the dialect build's pack.
+- FORTRESSGD_UNPACKER_PROJECT: the project both were exported from, with its
+  secret, so the tests know which paths and scripts the packs hold.
+"""
 
 from __future__ import annotations
 
@@ -7,43 +27,295 @@ import json
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
+import tempfile
 import unittest
+import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from tests.support import ROOT
 
+LOCK_PATH = ROOT / "testdata" / "fixtures" / "unpackers.lock.json"
+DESIGN_TOOLS = ("KeyDot", "GDRE Tools", "gdke", "GodotPCKExplorer")
+# A string literal in testdata/sample_project/main.gd. Mangling keeps literals.
+MARKER = os.environ.get("FORTRESSGD_UNPACKER_MARKER") or "FortressGD sample project"
+TIMEOUT = 900
+
+
+def _lock() -> dict:
+    return json.loads(LOCK_PATH.read_text(encoding="utf-8"))
+
+
+def _tool(name: str) -> dict:
+    return next(t for t in _lock()["tools"] if t["name"] == name)
+
 
 class UnpackerLockTests(unittest.TestCase):
-    def test_lock_file_names_keydot(self) -> None:
-        path = ROOT / "testdata" / "fixtures" / "unpackers.lock.json"
-        self.assertTrue(path.is_file())
-        data = json.loads(path.read_text(encoding="utf-8"))
-        names = [t.get("name") for t in data.get("tools", [])]
-        self.assertIn("KeyDot", names)
-        docs = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
-        self.assertIn("KeyDot", docs)
-        self.assertIn("FORTRESSGD_UNPACKER_TESTS", docs)
-        self.assertIn("github.com/Titoot/KeyDot", docs)
+    def test_lock_file_pins_every_tool_design_names(self) -> None:
+        tools = _lock()["tools"]
+        self.assertEqual(sorted(t["name"] for t in tools), sorted(DESIGN_TOOLS))
+        design = (ROOT / "DESIGN.md").read_text(encoding="utf-8")
+        for name in ("GDRE Tools", "KeyDot", "gdke", "GodotPCKExplorer"):
+            self.assertIn(name, design)
+        for t in tools:
+            with self.subTest(tool=t["name"]):
+                self.assertRegex(t["sha256"], r"^[0-9a-f]{64}$")
+                self.assertTrue(t["repo"].startswith("https://github.com/"))
+                self.assertEqual(
+                    t["download"], "{0}/releases/download/{1}/{2}".format(t["repo"], t["tag"], t["asset"])
+                )
+                self.assertIn(t["platform"], ("linux", "windows"))
+                self.assertRegex(t["env"], r"^FORTRESSGD_[A-Z]+$")
+                self.assertTrue(t["binary"])
+                self.assertTrue(t["godot"])
+                if t["test"] != "none":
+                    module, cls = t["test"].rsplit(".", 1)
+                    self.assertEqual(module, "tests.test_unpackers")
+                    self.assertTrue(issubclass(globals()[cls], unittest.TestCase))
 
-    def test_keydot_on_protected_exe_when_enabled(self) -> None:
-        if os.environ.get("FORTRESSGD_UNPACKER_TESTS") != "1":
-            self.skipTest("FORTRESSGD_UNPACKER_TESTS is not 1")
-        binary = os.environ.get("FORTRESSGD_KEYDOT") or shutil.which("keydot")
-        if not binary or not Path(binary).is_file():
-            self.skipTest("KeyDot binary not present")
-        lock = json.loads((ROOT / "testdata" / "fixtures" / "unpackers.lock.json").read_text(encoding="utf-8"))
-        pinned = next(t["sha256"] for t in lock["tools"] if t.get("name") == "KeyDot")
-        actual = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
-        self.assertEqual(actual, pinned, msg="KeyDot binary does not match the pinned sha256 in unpackers.lock.json")
+    def test_docs_name_every_pin(self) -> None:
+        docs = (ROOT / "docs" / "ci.md").read_text(encoding="utf-8")
+        self.assertIn("FORTRESSGD_UNPACKER_TESTS", docs)
+        for t in _lock()["tools"]:
+            with self.subTest(tool=t["name"]):
+                for value in (t["name"], t["repo"], t["tag"], t["env"], t["sha256"]):
+                    self.assertTrue(value in docs, msg="docs/ci.md does not name " + value)
+
+
+def _pinned_tool(test: unittest.TestCase, name: str) -> Path:
+    """The tool's runnable binary, after the asset passed its pinned sha256."""
+    if os.environ.get("FORTRESSGD_UNPACKER_TESTS") != "1":
+        test.skipTest("FORTRESSGD_UNPACKER_TESTS is not 1")
+    tool = _tool(name)
+    asset = os.environ.get(tool["env"])
+    if not asset or not Path(asset).is_file():
+        test.skipTest("{0} not present ({1})".format(name, tool["env"]))
+    actual = hashlib.sha256(Path(asset).read_bytes()).hexdigest()
+    test.assertEqual(
+        actual, tool["sha256"],
+        msg="{0} asset does not match the pinned sha256 in unpackers.lock.json".format(name),
+    )
+    if not asset.endswith(".zip"):
+        return Path(asset)
+    out = Path(tempfile.mkdtemp(prefix="unpacker-"))
+    test.addCleanup(shutil.rmtree, out, ignore_errors=True)
+    with zipfile.ZipFile(asset) as zf:
+        zf.extractall(out)
+    binary = out / tool["binary"]
+    test.assertTrue(binary.is_file(), msg="{0} has no {1}".format(asset, tool["binary"]))
+    binary.chmod(binary.stat().st_mode | stat.S_IXUSR)
+    return binary
+
+
+def _input(test: unittest.TestCase, env: str) -> Path:
+    value = os.environ.get(env)
+    if not value or not Path(value).is_file():
+        test.skipTest("no {0}".format(env))
+    return Path(value)
+
+
+@dataclass(frozen=True)
+class _Project:
+    secret: bytes
+    godot_tag: str
+    key_epoch: int
+
+
+def _project(test: unittest.TestCase) -> _Project:
+    from fortressgd.core.config import key_epoch
+    from fortressgd.core.export import load_project_config
+    from fortressgd.core.secret import load_secret_hex
+    from fortressgd.core.version import concrete_godot_tag
+
+    value = os.environ.get("FORTRESSGD_UNPACKER_PROJECT")
+    if not value or not Path(value).is_dir():
+        test.skipTest("no FORTRESSGD_UNPACKER_PROJECT")
+    root = Path(value)
+    cfg = load_project_config(root)
+    secret = bytes.fromhex(load_secret_hex(cwd=root))
+    return _Project(secret, concrete_godot_tag(str(cfg["godot"])), key_epoch(cfg))
+
+
+def _open_pack(data: bytes, project: _Project | None):
+    """(listing, body key) of a vanilla, derived-key or dialect pack."""
+    from fortressgd.core.pack import find_gdpc_offset, read_pack_listing
+    from fortressgd.core.pack_dialect import dialect_params_for_secret, read_dialect_listing
+    from fortressgd.core.verify import read_stock_listing
+
+    if project is None:
+        return read_pack_listing(data), None
+    magic, perm, key = dialect_params_for_secret(
+        project.secret, project.godot_tag, key_epoch=project.key_epoch
+    )
+    if find_gdpc_offset(data) is not None:
+        listing = read_stock_listing(
+            data, secret=project.secret, godot_tag=project.godot_tag, source="pack",
+            key_epoch=project.key_epoch,
+        )
+    else:
+        listing = read_dialect_listing(data, magic=magic, perm=perm, aes_key=key)
+    return listing, key
+
+
+def restock(data: bytes, listing, key: bytes | None, godot_tag: str) -> bytes:
+    """The pack's files as a plain stock pack: stock magic and field order, no
+    encryption, real MD5s. This is what a person holding the build's pack key (a
+    runtime dump, out of scope in DESIGN.md §1.3) could hand a stock tool, so it
+    isolates what the bytecode itself gives away. The GDRE test of nameless
+    bytecode uses it once something writes nameless bytecode (#73)."""
+    from fortressgd.core.pack import PACK_FILE_ENCRYPTED
+    from fortressgd.core.pack_dialect import decrypt_fae_blob
+    from tests.gdpc_fixture import make_gdpc
+
+    paths: list[str] = []
+    contents: dict[str, bytes] = {}
+    for item in listing.files:
+        body = listing.blob(data, item)
+        if item.flags & PACK_FILE_ENCRYPTED:
+            if key is None:
+                raise ValueError("encrypted body without a key: " + item.path)
+            body = decrypt_fae_blob(body, key)
+        paths.append(item.path)
+        contents[item.path] = body
+    major, minor, patch = (int(p) for p in godot_tag.split(".")[:3])
+    return make_gdpc(paths, version=3, major=major, minor=minor, patch=patch, contents=contents, md5=True)
+
+
+def _bare(path: str) -> str:
+    return path[len("res://"):] if path.startswith("res://") else path
+
+
+def _scripts(listing) -> list[str]:
+    """Packed GDScript, as the .gd paths a decompiler would write."""
+    return sorted(_bare(i.path)[:-1] for i in listing.files if i.path.endswith(".gdc"))
+
+
+def _decode(raw: bytes) -> str:
+    """Tool output as text. GodotPCKExplorer's console build writes UTF-16LE."""
+    if raw.startswith(b"\xff\xfe") or (len(raw) >= 4 and raw.count(b"\x00") * 3 > len(raw)):
+        return raw.decode("utf-16-le", errors="replace").lstrip("\ufeff")
+    return raw.decode("utf-8", errors="replace")
+
+
+def _run(cmd: list[str], timeout: int = TIMEOUT) -> str:
+    proc = subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    return _decode(proc.stdout) + _decode(proc.stderr)
+
+
+def _without(out: str, boilerplate: str) -> str:
+    """`out` minus every line that also appears in `boilerplate`."""
+    skip = {line.strip() for line in boilerplate.splitlines() if line.strip()}
+    return "\n".join(line for line in out.splitlines() if line.strip() not in skip)
+
+
+class GdreTests(unittest.TestCase):
+    """GDRE Tools (gdsdecomp), Linux, headless."""
+
+    def setUp(self) -> None:
+        self.gdre = _pinned_tool(self, "GDRE Tools")
+
+    def _list(self, pack: Path) -> str:
+        """--list-files output without GDRE's help text, which it prints after an
+        error and whose examples name res://main.gdc."""
+        help_text = _run([str(self.gdre), "--headless", "--help"])
+        self.assertIn("--list-files", help_text)
+        out = _run([str(self.gdre), "--headless", "--list-files={0}".format(pack)])
+        return _without(out, help_text)
+
+    def _recover(self, pack: Path) -> tuple[Path, str]:
+        out = Path(tempfile.mkdtemp(prefix="gdre-"))
+        self.addCleanup(shutil.rmtree, out, ignore_errors=True)
+        log = _run([str(self.gdre), "--headless", "--recover={0}".format(pack), "--output={0}".format(out / "p")])
+        return out / "p", log
+
+    # Positive controls: GDRE reads and decompiles the same project unprotected.
+
+    def test_control_lists_a_vanilla_pack(self) -> None:
+        pack = _input(self, "FORTRESSGD_VANILLA_PCK")
+        listing, _ = _open_pack(pack.read_bytes(), None)
+        out = self._list(pack)
+        for item in listing.files:
+            self.assertIn(_bare(item.path), out, msg=out[-4000:])
+
+    def test_control_recovers_vanilla_scripts(self) -> None:
+        pack = _input(self, "FORTRESSGD_VANILLA_PCK")
+        out, log = self._recover(pack)
+        self.assertTrue(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
+
+    # The protected builds.
+
+    def test_cannot_list_a_dialect_pack(self) -> None:
+        from fortressgd.core.pack import find_gdpc_offset
+
+        pack = _input(self, "FORTRESSGD_DIALECT_PCK")
+        data = pack.read_bytes()
+        self.assertIsNone(find_gdpc_offset(data), "FORTRESSGD_DIALECT_PCK is a stock GDPC pack")
+        listing, _ = _open_pack(data, _project(self))
+        out = self._list(pack)
+        for item in listing.files:
+            self.assertNotIn(_bare(item.path), out, msg="GDRE listed the dialect pack:\n" + out[-4000:])
+
+    def test_recovers_nothing_from_the_derived_key_pack(self) -> None:
+        pack = _input(self, "FORTRESSGD_PROTECTED_PCK")
+        data = pack.read_bytes()
+        _encrypted_directory(data)
+        listing, _ = _open_pack(data, _project(self))
+        listed = self._list(pack)
+        for item in listing.files:
+            self.assertNotIn(_bare(item.path), listed, msg="GDRE listed the derived-key pack:\n" + listed[-4000:])
+        out, log = self._recover(pack)
+        self.assertFalse(_any_text_with(out, "*", MARKER), msg="GDRE recovered script text:\n" + log[-4000:])
+        self.assertEqual(_recovered(out, listing), [], msg=log[-4000:])
+
+
+class PckExplorerTests(unittest.TestCase):
+    """GodotPCKExplorer native console build, Linux."""
+
+    def setUp(self) -> None:
+        self.tool = _pinned_tool(self, "GodotPCKExplorer")
+
+    def _list(self, pack: Path) -> str:
+        return _run([str(self.tool), "-l", str(pack)], timeout=300)
+
+    def test_control_lists_a_vanilla_pack(self) -> None:
+        pack = _input(self, "FORTRESSGD_VANILLA_PCK")
+        listing, _ = _open_pack(pack.read_bytes(), None)
+        out = self._list(pack)
+        for item in listing.files:
+            self.assertIn(_bare(item.path), out, msg=out[-4000:])
+
+    def test_cannot_open_a_dialect_pack(self) -> None:
+        pack = _input(self, "FORTRESSGD_DIALECT_PCK")
+        listing, _ = _open_pack(pack.read_bytes(), _project(self))
+        out = self._list(pack)
+        for item in listing.files:
+            self.assertNotIn(_bare(item.path), out, msg="PCK Explorer listed the dialect pack:\n" + out[-4000:])
+
+    def test_cannot_list_the_derived_key_pack(self) -> None:
+        pack = _input(self, "FORTRESSGD_PROTECTED_PCK")
+        data = pack.read_bytes()
+        _encrypted_directory(data)
+        listing, _ = _open_pack(data, _project(self))
+        out = self._list(pack)
+        for item in listing.files:
+            self.assertNotIn(_bare(item.path), out, msg="PCK Explorer listed the derived-key pack:\n" + out[-4000:])
+
+
+class KeyDotTests(unittest.TestCase):
+    """KeyDot, Windows: static key extraction from the protected game.exe."""
+
+    def test_keydot_on_protected_exe(self) -> None:
+        binary = _pinned_tool(self, "KeyDot")
         target = os.environ.get("FORTRESSGD_PROTECTED_EXE")
         if not target or not Path(target).is_file():
             self.skipTest("no protected exe (FORTRESSGD_PROTECTED_EXE)")
         pack = Path(os.environ.get("FORTRESSGD_PROTECTED_PCK") or Path(target).with_name("game.pck"))
         if not pack.is_file():
             pack = Path(target)
-        proc = subprocess.run([binary, target], capture_output=True, text=True)
+        proc = subprocess.run([str(binary), target], capture_output=True, text=True)
         combined = proc.stdout + proc.stderr
         log = os.environ.get("FORTRESSGD_KEYDOT_LOG")
         if log:
@@ -60,6 +332,10 @@ class UnpackerLockTests(unittest.TestCase):
                 msg="KeyDot recovered the pack key from {0}:\n{1}".format(target, combined),
             )
 
+
+class UnpackerHelperTests(unittest.TestCase):
+    """The helpers the tests above rely on; no binaries needed."""
+
     def test_key_check_opens_a_pack_with_its_own_key(self) -> None:
         # Control for the KeyDot test: the right key opens the directory, others do not.
         key = hashlib.sha256(b"fortressgd.test.keydot").digest()
@@ -74,6 +350,75 @@ class UnpackerLockTests(unittest.TestCase):
         out = "Anchor : x\n32-byte (hex)    : {0}\n".format(landed.hex().upper())
         self.assertEqual(_candidate_keys(out), [landed])
         self.assertEqual(_candidate_keys("no key found"), [])
+
+    def test_restock_decrypts_directory_and_bodies(self) -> None:
+        from fortressgd.core.pack import PACK_FILE_ENCRYPTED, read_pack_listing
+        from fortressgd.core.pack_dialect import (
+            STOCK_INDEX_PERM, STOCK_PACK_MAGIC, encrypt_fae_directory, read_dialect_listing,
+        )
+        from tests.gdpc_fixture import PACK_DIR_ENCRYPTED, make_gdpc
+
+        key = hashlib.sha256(b"fortressgd.test.restock").digest()
+        plain = {"res://main.gdc": b"GDSC" + bytes(28), "res://main.tscn": b"[gd_scene]"}
+        stored = {
+            "res://main.gdc": encrypt_fae_directory(plain["res://main.gdc"], key, bytes(range(16))),
+            "res://main.tscn": plain["res://main.tscn"],
+        }
+        data = make_gdpc(
+            list(plain), flags=PACK_DIR_ENCRYPTED, aes_key=key, contents=stored,
+            file_flags={"res://main.gdc": PACK_FILE_ENCRYPTED},
+        )
+        listing = read_dialect_listing(data, magic=STOCK_PACK_MAGIC, perm=STOCK_INDEX_PERM, aes_key=key)
+        out = restock(data, listing, key, "4.7.2")
+        again = read_pack_listing(out)
+        self.assertEqual([i.path for i in again.files], list(plain))
+        self.assertEqual(struct.unpack_from("<3I", out, 8), (4, 7, 2))
+        for item in again.files:
+            self.assertEqual(item.flags, 0)
+            body = again.blob(out, item)
+            self.assertEqual(body, plain[item.path])
+        self.assertEqual(_scripts(listing), ["main.gd"])
+        with self.assertRaises(ValueError):
+            restock(data, listing, None, "4.7.2")
+
+    def test_decode_reads_utf16_and_utf8_output(self) -> None:
+        text = "[12:54:24]\tOpen PCK: main.gdc\n"
+        self.assertEqual(_decode(text.encode("utf-16-le")), text)
+        self.assertEqual(_decode(b"\xff\xfe" + text.encode("utf-16-le")), text)
+        self.assertEqual(_decode(text.encode("utf-8")), text)
+        self.assertEqual(_decode(b""), "")
+
+    def test_without_drops_help_lines_only(self) -> None:
+        help_text = "Usage:\n  - Example: 'res://main.gdc' matches\n"
+        out = "ERROR: Can't open pack!\n  - Example: 'res://main.gdc' matches\nres://main.gdc\n"
+        self.assertEqual(_without(out, help_text), "ERROR: Can't open pack!\nres://main.gdc")
+
+    def test_recovered_matches_decompiled_scripts_only(self) -> None:
+        from tests.gdpc_fixture import make_gdpc
+        from fortressgd.core.pack import read_pack_listing
+
+        listing = read_pack_listing(make_gdpc(["res://a/b.gdc", "res://c.tscn"]))
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self.assertEqual(_recovered(out, listing), [])
+            (out / "a").mkdir()
+            (out / "a" / "b.gd").write_text("extends Node\n", encoding="utf-8")
+            (out / "c.gd").write_text("x\n", encoding="utf-8")
+            self.assertEqual(_recovered(out, listing), ["a/b.gd"])
+            self.assertTrue(_any_text_with(out, "*.gd", "extends"))
+            self.assertFalse(_any_text_with(out, "*.gd", MARKER))
+
+
+def _recovered(out: Path, listing) -> list[str]:
+    """Packed scripts that came back as .gd files."""
+    return [s for s in _scripts(listing) if (out / s).is_file()]
+
+
+def _any_text_with(root: Path, pattern: str, needle: str) -> bool:
+    if not root.is_dir():
+        return False
+    raw = needle.encode("utf-8")
+    return any(p.is_file() and raw in p.read_bytes() for p in root.rglob(pattern))
 
 
 def _candidate_keys(output: str) -> list[bytes]:
@@ -116,6 +461,7 @@ def _encrypted_test_pack(key: bytes) -> bytes:
         aes_key=key, iv=bytes(16), contents={"res://a.gd": b"x"},
     )
     return b"GDPC" + pack[4:]
+
 
 if __name__ == "__main__":
     unittest.main()

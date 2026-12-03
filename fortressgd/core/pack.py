@@ -75,12 +75,24 @@ class PackListing:
     dir_encrypted: bool = False
 
     def blob(self, data: bytes, item: PackedFile) -> bytes:
-        if item.size <= 0:
-            return b""
+        """A packed file's bytes as stored. For PACK_FILE_ENCRYPTED that is the whole
+        FileAccessEncrypted blob: Godot's exporter records the plaintext size in the
+        index, and the reader takes the blob's length from its own header (md5[16],
+        u64 length, iv[16], ciphertext padded to 16 bytes)."""
         start = self.file_base + item.ofs
-        if start < 0 or start + item.size > len(data):
+        size = item.size
+        if item.flags & PACK_FILE_ENCRYPTED:
+            if start < 0 or start + 40 > len(data):
+                raise PackError("truncated packed file {0}".format(item.path))
+            length = struct.unpack_from("<Q", data, start + 16)[0]
+            if length != item.size:
+                raise PackError("encrypted packed file {0} does not match its index size".format(item.path))
+            size = 40 + length + (16 - length % 16) % 16
+        elif size <= 0:
+            return b""
+        if start < 0 or start + size > len(data):
             raise PackError("truncated packed file {0}".format(item.path))
-        return data[start : start + item.size]
+        return data[start : start + size]
 
     def index_bytes(self, data: bytes) -> bytes:
         """The signed range: the on-disk directory from dir_abs to its end.

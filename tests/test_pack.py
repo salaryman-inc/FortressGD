@@ -76,6 +76,48 @@ class PackListTests(unittest.TestCase):
             list_packed_paths(b"")
 
 
+class EncryptedBodyTests(unittest.TestCase):
+    """Godot's exporter indexes an encrypted body with its plaintext size; the
+    FileAccessEncrypted blob on disk is 40 header bytes plus padded ciphertext."""
+
+    def _pack(self, body: bytes) -> tuple[bytes, bytes]:
+        from fortressgd.core.pack import PACK_FILE_ENCRYPTED
+        from fortressgd.core.pack_dialect import encrypt_fae_directory
+
+        key = bytes(range(32))
+        blob = encrypt_fae_directory(body, key, bytes(16))
+        data = make_gdpc(
+            ["res://a.gdc", "res://b.txt"], contents={"res://a.gdc": blob, "res://b.txt": b"after"},
+            file_flags={"res://a.gdc": PACK_FILE_ENCRYPTED},
+        )
+        return data, key
+
+    def test_index_holds_plaintext_size_and_blob_reads_whole_blob(self) -> None:
+        from fortressgd.core.pack import read_pack_listing
+        from fortressgd.core.pack_dialect import decrypt_fae_blob
+
+        body = b"GDSC" + bytes(range(37))  # not a multiple of 16
+        data, key = self._pack(body)
+        listing = read_pack_listing(data)
+        enc, plain = listing.files
+        self.assertEqual(enc.size, len(body))
+        blob = listing.blob(data, enc)
+        self.assertEqual(len(blob), 40 + 48)
+        self.assertEqual(decrypt_fae_blob(blob, key), body)
+        self.assertEqual(listing.blob(data, plain), b"after")
+
+    def test_blob_refuses_a_header_that_disagrees_with_the_index(self) -> None:
+        from fortressgd.core.pack import read_pack_listing
+
+        data, _key = self._pack(b"x" * 20)
+        listing = read_pack_listing(data)
+        start = listing.file_base + listing.files[0].ofs
+        bad = bytearray(data)
+        struct.pack_into("<Q", bad, start + 16, 4096)
+        with self.assertRaises(PackError):
+            listing.blob(bytes(bad), listing.files[0])
+
+
 class DialectPackTests(unittest.TestCase):
     def setUp(self) -> None:
         self.secret = bytes(range(SECRET_BYTES))

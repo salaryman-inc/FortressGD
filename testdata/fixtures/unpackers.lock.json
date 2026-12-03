@@ -1,16 +1,70 @@
 {
-  "schema": 1,
-  "note": "Unpacker binaries are not vendored. CI obtains them as documented in docs/ci.md. Set FORTRESSGD_UNPACKER_TESTS=1 to run optional tests.",
+  "schema": 2,
+  "note": "Unpacker binaries are not vendored. CI downloads each pinned asset and checks its sha256 before running it (docs/ci.md). Set FORTRESSGD_UNPACKER_TESTS=1 to run the optional tests. python3 -m tests.unpacker_pins checks these pins against GitHub.",
   "tools": [
     {
       "name": "KeyDot",
       "repo": "https://github.com/Titoot/KeyDot",
       "version": "1.0.3",
       "tag": "v1.0.3",
+      "asset": "keydot.exe",
       "download": "https://github.com/Titoot/KeyDot/releases/download/v1.0.3/keydot.exe",
       "sha256": "048cd2db98af3d09612284bdebd7b4f899dfef085edce9f24d3d2b921248f326",
+      "binary": "keydot.exe",
       "env": "FORTRESSGD_KEYDOT",
-      "purpose": "Static AES key extraction. Failure to recover the 32-byte key from a Phase-2 protected exe is a pass."
+      "platform": "windows",
+      "godot": "any 4.x Windows exe (pattern scan, no version table); run against 4.6.2 and 4.7.2",
+      "purpose": "Static AES key extraction. Failure to recover the 32-byte key from a Phase-2 protected exe is a pass.",
+      "digest_source": "GitHub's published asset digest, checked against the download",
+      "test": "tests.test_unpackers.KeyDotTests"
+    },
+    {
+      "name": "GDRE Tools",
+      "repo": "https://github.com/GDRETools/gdsdecomp",
+      "version": "2.7.4",
+      "tag": "v2.7.4",
+      "asset": "GDRE_tools-v2.7.4-linux.zip",
+      "download": "https://github.com/GDRETools/gdsdecomp/releases/download/v2.7.4/GDRE_tools-v2.7.4-linux.zip",
+      "sha256": "3dc4f1244dda62e41e0c952ac00a69e60e07f3b0d5a211164806bf9d41a54758",
+      "binary": "gdre_tools.x86_64",
+      "env": "FORTRESSGD_GDRE",
+      "platform": "linux",
+      "godot": "4.x packs and bytecode; its bytecode table names 4.5.0 as the newest change; run against 4.6.2 and 4.7.2",
+      "purpose": "Full project recovery. Must not list the dialect or derived-key pack, and must recover no script from the derived-key pack. The nameless-bytecode check waits on #73.",
+      "digest_source": "GitHub's published asset digest, checked against the download",
+      "test": "tests.test_unpackers.GdreTests"
+    },
+    {
+      "name": "GodotPCKExplorer",
+      "repo": "https://github.com/DmitriySalnikov/GodotPCKExplorer",
+      "version": "1.6.0",
+      "tag": "1.6.0",
+      "asset": "GodotPCKExplorer_1.6.0_native-console-linux-64.zip",
+      "download": "https://github.com/DmitriySalnikov/GodotPCKExplorer/releases/download/1.6.0/GodotPCKExplorer_1.6.0_native-console-linux-64.zip",
+      "sha256": "2037eeba560f5ee6a8f811b5b436db2e58025e862d3c55bf849a53fc7a047b6d",
+      "binary": "GodotPCKExplorer.Console",
+      "env": "FORTRESSGD_PCKEXPLORER",
+      "platform": "linux",
+      "godot": "pack formats 1-3 (Godot 3.x-4.x, 4.4 removal flags); run against 4.6.2 and 4.7.2",
+      "purpose": "PCK listing and extraction. Must not open a dialect pack.",
+      "digest_source": "GitHub's published asset digest, checked against the download",
+      "test": "tests.test_unpackers.PckExplorerTests"
+    },
+    {
+      "name": "gdke",
+      "repo": "https://github.com/char-ptr/gdke",
+      "version": "0.2.3",
+      "tag": "0.2.3",
+      "asset": "gdke-gui.exe",
+      "download": "https://github.com/char-ptr/gdke/releases/download/0.2.3/gdke-gui.exe",
+      "sha256": "d51c5d35e3b497a028b6f210936c68cf413d2626998169dbb31fb28ecd7cadc0",
+      "binary": "gdke-gui.exe",
+      "env": "FORTRESSGD_GDKE",
+      "platform": "windows",
+      "godot": "Windows x86_64 builds, given a user-supplied byte signature of the open_and_parse call; ships no signature for 4.6 or 4.7",
+      "purpose": "Runtime key capture: starts the game, injects a DLL and hooks FileAccessEncrypted::open_and_parse. Out of scope (DESIGN.md 1.3, anything that executes the build): with a working signature it returns that build's pack key. The release is a GUI with no command line, so CI does not run it. Pinned so the version the docs name is fixed.",
+      "digest_source": "hash of the downloaded asset (GitHub publishes no digest for this release)",
+      "test": "none"
     }
   ]
 }

@@ -221,3 +221,24 @@ jobs:
             echo "error: a Godot shader test was skipped" >&2
             exit 1
           fi
+
+  unpacker-pins:
+    # Run by hand: checks every pin in testdata/fixtures/unpackers.lock.json
+    # against the release on GitHub (asset present, sha256 matches the download
+    # and GitHub's published digest) and lists each release's assets for
+    # re-pinning. Needs the network, so it is not part of pull request checks.
+    name: Unpacker pins
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Check the pinned unpacker releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -m tests.unpacker_pins --list

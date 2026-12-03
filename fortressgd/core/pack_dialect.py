@@ -11,6 +11,7 @@ from fortressgd.core.aes_cfb import aes256_cfb128
 from fortressgd.core.kdf import FGD_KDF_LEN, fgd_kdf_1
 from fortressgd.core.pack import (
     PACK_DIR_ENCRYPTED,
+    PACK_FILE_ENCRYPTED,
     PACK_FILE_REMOVAL,
     PACK_FORMAT_V3,
     PACK_FORMAT_V4,
@@ -177,7 +178,8 @@ def encode_dialect_index(
     Build a dialect pack index. Not a Godot packer.
 
     When PACK_DIR_ENCRYPTED is set, `aes_key` must be the FGD-KDF-1 output.
-    `file_flags` sets the per-file index flags; bodies are written as given.
+    `file_flags` sets the per-file index flags; bodies are written as given, and an
+    encrypted body is indexed with its plaintext size, as Godot does.
     """
     if magic == STOCK_PACK_MAGIC:
         raise PackError("dialect magic must not equal stock GDPC")
@@ -193,9 +195,10 @@ def encode_dialect_index(
         records.extend(struct.pack("<I", len(raw) + pad))
         records.extend(raw)
         records.extend(b"\x00" * pad)
-        _write_index_fields(
-            records, perm, cursor, len(body), b"\x00" * 16, (file_flags or {}).get(path, 0)
-        )
+        file_flag = (file_flags or {}).get(path, 0)
+        # Godot records an encrypted body's plaintext size; the blob carries its own length.
+        size = struct.unpack_from("<Q", body, 16)[0] if file_flag & PACK_FILE_ENCRYPTED else len(body)
+        _write_index_fields(records, perm, cursor, size, b"\x00" * 16, file_flag)
         cursor += len(body)
     file_data = b"".join(bodies)
 

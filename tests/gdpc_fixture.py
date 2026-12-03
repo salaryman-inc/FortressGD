@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
 
 PACK_MAGIC = 0x43504447
@@ -21,6 +22,7 @@ def make_gdpc(
     aes_key: bytes | None = None,
     iv: bytes | None = None,
     file_flags: dict[str, int] | None = None,
+    md5: bool = False,
 ) -> bytes:
     """
     Build a Godot 4 pack (v2 / v3 / v4). Empty bodies unless `contents`.
@@ -28,7 +30,9 @@ def make_gdpc(
     With `flags & 1` (PACK_DIR_ENCRYPTED) and `aes_key`, the directory is stored as
     upstream does: plaintext u32 file_count, then a FileAccessEncrypted blob of the
     records. Without `aes_key` only the header flag is set. `file_flags` sets the
-    per-file index flags; bodies are written as given.
+    per-file index flags; bodies are written as given. An encrypted body (flag 1) is
+    recorded with its plaintext size, as Godot's exporter records it. With `md5` each record
+    carries the MD5 of its body, as Godot's exporter writes it (zeros otherwise).
     """
     blobs = contents or {}
     bodies = [blobs.get(path, b"") for path in paths]
@@ -49,8 +53,8 @@ def make_gdpc(
         dir_buf.extend(raw)
         dir_buf.extend(b"\x00" * pad)
         du64(cursor)
-        du64(len(body))
-        dir_buf.extend(b"\x00" * 16)
+        du64(_index_size(body, (file_flags or {}).get(path, 0)))
+        dir_buf.extend(hashlib.md5(body).digest() if md5 else b"\x00" * 16)
         du32((file_flags or {}).get(path, 0))
         cursor += len(body)
     file_data = b"".join(bodies)
@@ -103,6 +107,13 @@ def make_gdpc(
     buf.extend(dir_buf)
     buf.extend(file_data)
     return bytes(buf)
+
+
+def _index_size(body: bytes, flags: int) -> int:
+    """Godot's index size: the plaintext length for an encrypted body."""
+    if flags & 1:
+        return struct.unpack_from("<Q", body, 16)[0]
+    return len(body)
 
 
 def embed_exe(pck: bytes, prefix: bytes = b"MZ\x00\x00FAKE-PE") -> bytes:
