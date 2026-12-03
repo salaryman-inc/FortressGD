@@ -164,7 +164,9 @@ jobs:
           assert (docker_dir() / "entrypoint.sh").is_file()
           assert (plugin_source_dir() / "plugin.cfg").is_file()
           assert example_toml_path().is_file()
-          print("ok: sdist install ships plugin, patches, docker and example config")
+          from fortressgd.core.artifact_scan import load_anchors
+          assert load_anchors()["fingerprints"]
+          print("ok: sdist install ships plugin, patches, docker, example config and anchors.json")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -20,7 +20,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - **Shaders:** Godot ships `.gdshader` / `.gdshaderinc` as plain text. `verify` fails if a packed shader still contains `//` or `/* */` comments; strip them before release, or list the path in `[filters].include` to accept it. FortressGD does not minify shaders yet
 - **C# projects are not supported yet.** `doctor` and `export` refuse a Godot .NET project (a `*.csproj` at the root, or `.godot/mono`). FortressGD templates have no .NET module, so C# scripts would not run; the managed assemblies ship outside the encrypted, signed pack; and they decompile to near-original C#. Support is tracked in [#44](https://github.com/salaryman-inc/FortressGD/issues/44); see also [`THREAT_MODEL.md`](THREAT_MODEL.md)
 - Official-editor workflow: add the `fortressgd_production` feature tag and export as usual
-- `fortressgd verify` lists packed paths and fails CI if excluded files leaked
+- `fortressgd verify` lists packed paths and fails CI if excluded files leaked. It also fails on bytes that must not ship: the secret or a key derived from it, and on protected builds strings naming FortressGD, the stock strings KeyDot searches for, and a stock pack header in a dialect build. `--executable PATH` scans the game executable too
 
 **Derived encryption key**
 
@@ -382,7 +382,7 @@ fortressgd secret generate | fortressgd secret status
 fortressgd templates build [--godot X.Y.Z] [--platform windows|linux]
 fortressgd templates list
 fortressgd export --preset NAME
-fortressgd verify PATH.pck|PATH.exe
+fortressgd verify PATH.pck|PATH.exe [--executable PATH]
 fortressgd mangle-report [--json] [--all]
 ```
 
@@ -397,6 +397,7 @@ Every command accepts `--secret-file PATH`. `--platform` is repeatable (`--platf
 | `templates build` | Build `template_release` for `(godot, secret_hash, platform, key_epoch)`: relink in the release's pinned build image for a dialect template, or compile in Docker. `--from-source`, `--image REF`, `--editor`. |
 | `templates list` | Names of cached templates. |
 | `export` | Production export with derived AES key (and dialect/mangle/sign when enabled), then `verify` when `verify_on_export` is true. |
+| `verify` | List packed paths and fail (exit 2) on leaked files, unencrypted scripts, shader comments, and bytes that must not ship: secret material, and on protected builds FortressGD fingerprints, KeyDot anchor strings and a stock pack header in a dialect build. `--executable PATH` byte-scans the game executable as well. Reports the file and offset, never a secret value. |
 | `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, `class_name`, `fortressgd:keep`) with the file responsible. Needs no secret. `--json` for the full report, `--all` for every name. |
 | `verify` | List packed paths; fail on leaked excludes, shipped `.pdb` files or source maps next to the artifact, shaders that still contain comments, unencrypted bodies in an encrypted pack, leftover debug tables, or bad signatures. |
 

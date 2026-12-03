@@ -464,6 +464,13 @@ Checks:
 4. No packed `*.fortressgd.map.json`, and none next to the artifact.
 5. If `nameless_bytecode`: fail if debug name tables present in `.gdc`.
 5a. If the pack directory is encrypted: fail if no file body is encrypted, or if any script body (`.gdc`, `.gde`, `.gd`) is not. `[filters].include` exempts a path.
+5b. Byte scan of the artifact, and of the game executable given with `--executable` (`core/artifact_scan.py`, #20). It fails with the kind, the file and the offset, never the value:
+   - `secret-material`: the project secret, mangler key, pack AES key (for the configured `key_epoch`) or pack-signing seed, as raw bytes, hex, upper-case hex or UTF-16 hex. Needs the secret; the same needles as `leakscan`.
+   - `fingerprint`: a string naming FortressGD (`core/anchors.json`), as ASCII or UTF-16LE. Protected builds only (dialect, or an encrypted directory): a Phase 1 pack is readable anyway and its project files name the editor plugin.
+   - `anchor-string`: the stock Godot strings KeyDot-class scanners key on, per Godot tag (`core/anchors.json`). Protected builds only, since a Phase 1 executable is a stock template. Tests check that `0001-key-derive.patch` removes each one.
+   - `stock-magic`: a stock `GDPC` header (magic, format 2–4, major 4) in a dialect build, even one too damaged for check 2 to open. There is no `GDSC` check: nameless bytecode keeps the stock magic, and unencrypted bytecode already fails 5a.
+
+   It reads only the bytes as shipped; encrypted bodies are not decrypted for it. Every pattern is at least 8 bytes, so ciphertext does not match by chance. One pass of a literal alternation takes about 7–8 s per GiB in CPython. `export` scans the pack it verifies; it does not pass the executable yet, because `-sig` templates still contain the signature prefix `fortressgd.pack.sig.v1`, which the template audit (#20, second part) removes.
 6. Optional: run pinned KeyDot/GDRE binaries from `unpackers.lock.json` in a sandbox when `FORTRESSGD_UNPACKER_TESTS=1`. Failure of those tools to recover the project is a **pass**.
 
 Do not vendor unpacker binaries in the default clone. Document how CI obtains them.

@@ -47,6 +47,7 @@ include = ["fortressgd*"]
 [tool.setuptools.package-data]
 fortressgd = [
   "fortressgd.example.toml",
+  "core/anchors.json",
   "plugin/addons/fortressgd/*",
   "patches/*/*",
   "docker/*",
