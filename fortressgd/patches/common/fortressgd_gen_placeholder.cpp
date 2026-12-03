@@ -41,3 +41,9 @@ void fgd_pack_pubkey(uint8_t r_pubkey[32]) {
 	(void)r_pubkey;
 	__builtin_trap();
 }
+
+void fgd_message(uint32_t p_id, char r_msg[FGD_MESSAGE_MAX]) {
+	(void)p_id;
+	(void)r_msg;
+	__builtin_trap();
+}

@@ -12,6 +12,66 @@ from tests.support import PKG, ROOT, run_fortressgd, seed_mini_godot_tree, write
 
 KEYDOT_ANCHOR = "Can't open encrypted pack directory."
 
+# Godot error macros that compile (some of) their arguments in as text, and how
+# many leading arguments each stringifies.
+_STRINGIFYING_MACROS = {
+    "ERR_FAIL_COND": 1, "ERR_FAIL_COND_V": 1, "ERR_FAIL_COND_MSG": 1, "ERR_FAIL_COND_V_MSG": 1,
+    "ERR_CONTINUE": 1, "ERR_CONTINUE_MSG": 1, "ERR_BREAK": 1, "ERR_BREAK_MSG": 1,
+    "CRASH_COND": 1, "CRASH_COND_MSG": 1, "DEV_ASSERT": 1,
+    "ERR_FAIL_NULL": 1, "ERR_FAIL_NULL_V": 1, "ERR_FAIL_NULL_MSG": 1, "ERR_FAIL_NULL_V_MSG": 1,
+    "ERR_FAIL_INDEX": 2, "ERR_FAIL_INDEX_V": 2, "ERR_FAIL_INDEX_MSG": 2, "ERR_FAIL_INDEX_V_MSG": 2,
+    "ERR_FAIL_UNSIGNED_INDEX": 2, "ERR_FAIL_UNSIGNED_INDEX_V": 2, "CRASH_BAD_INDEX": 2,
+}
+
+
+def _added_code_lines(patch: Path) -> list[tuple[int, str]]:
+    """(line number, code) for each line a patch adds, comments removed."""
+    out = []
+    in_block = False
+    for number, line in enumerate(patch.read_text(encoding="utf-8").splitlines(), 1):
+        if not line.startswith("+") or line.startswith("+++"):
+            continue
+        code = line[1:]
+        stripped = code.strip()
+        if in_block:
+            if "*/" in stripped:
+                in_block = False
+            continue
+        if stripped.startswith("/*"):
+            in_block = "*/" not in stripped
+            continue
+        if stripped.startswith(("//", "*")):
+            continue
+        out.append((number, code.split("//", 1)[0]))
+    return out
+
+
+def _stringified_macro_args(code: str) -> list[str]:
+    """The source text of every argument an error macro on this line stringifies."""
+    import re
+
+    found = []
+    for m in re.finditer(r"\b([A-Z_]+)\(", code):
+        count = _STRINGIFYING_MACROS.get(m.group(1))
+        if not count:
+            continue
+        args, depth, current = [], 0, ""
+        for ch in code[m.end():]:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                if depth == 0:
+                    break
+                depth -= 1
+            elif ch == "," and depth == 0:
+                args.append(current)
+                current = ""
+                continue
+            current += ch
+        args.append(current)
+        found.extend(args[:count])
+    return found
+
 
 class PatchTests(unittest.TestCase):
     def test_series_lists_key_derive_then_pack_hooks(self) -> None:
@@ -63,6 +123,24 @@ class PatchTests(unittest.TestCase):
                     text = (tag_dir / other).read_text(encoding="utf-8")
                     self.assertNotIn("fortressgd_variant.h", text, msg=other)
 
+    def test_patches_compile_in_no_fixed_strings(self) -> None:
+        # #20: whatever a patch adds to Godot ends up in every template, the same in
+        # each. A string literal there names the tool or the option it serves, and a
+        # condition-stringifying macro (ERR_FAIL_COND and kin) compiles the
+        # condition's source text in. Messages go through fortressgd_msg(), which
+        # decodes them from the per-build generated code (fgd_message).
+        for tag in ("4.6.2", "4.7.2"):
+            for patch in patch_files(PKG / "patches" / tag):
+                for number, code in _added_code_lines(patch):
+                    where = "{0}/{1} line {2}: {3}".format(tag, patch.name, number, code.strip())
+                    if code.lstrip().startswith("#include"):
+                        continue
+                    self.assertNotRegex(code, r'"|R"\(', "string literal in " + where)
+                    # A string spelled out as characters, as the v1 signature prefix was.
+                    self.assertNotRegex(code, r"('.',\s*){3}'.'", "character string in " + where)
+                    for args in _stringified_macro_args(code):
+                        self.assertNotRegex(args, r"(?i)fgd|fortress", "stringified condition in " + where)
+
     def test_apply_check_on_upstream_tag(self) -> None:
         log_lines = []
         for tag in ("4.6.2", "4.7.2"):
@@ -93,6 +171,9 @@ class PatchTests(unittest.TestCase):
                     "FGD_DIALECT_SALT", "hkdf", "secret[",
                 ):
                     self.assertNotIn(gone, kdf)
+                # #20: the messages come from fgd_message(), not a fixed encoding.
+                self.assertIn("fgd_message(p_id, buf);", kdf)
+                self.assertNotIn("0xA5", kdf)
                 for blob in (header, patched, packer, exporter):
                     self.assertIn("FORTRESSGD_DIALECT", blob)
                 self.assertIn("FGD_PACK_MAGIC", header)
@@ -125,7 +206,9 @@ class PatchTests(unittest.TestCase):
                 sign_start = patched.index("struct FGDPackEntry")
                 sign_block = patched[sign_start : patched.index("return true;", sign_start)]
                 self.assertIn("FGD_REQUIRE_PACK_SIGNATURE", sign_block, msg=tag)
-                self.assertIn('"Pack signature missing."', sign_block, msg=tag)
+                self.assertIn("fortressgd_msg(FGD_MSG_SIG_MISSING)", sign_block, msg=tag)
+                # #20: the signed message is the directory alone, with no fixed prefix.
+                self.assertIn("msg.resize(fgd_n);", sign_block, msg=tag)
                 self.assertNotIn("!enc_directory &&", sign_block, msg=tag)
                 self.assertIn("fgd_dir_abs + 4 + 16 + 8 + 16", sign_block, msg=tag)
                 verify_at = sign_block.index("fortressgd_ed25519_verify(")
@@ -144,11 +227,11 @@ class PatchTests(unittest.TestCase):
                     salt_at = patched.index("Vector<uint8_t> salt_data = f->get_buffer(32);")
                     sig_at = patched.index("f->get_buffer(fgd_sig, 64);")
                     self.assertLess(salt_at, sig_at)
-                    self.assertIn("not supported for encrypted sparse bundles", patched)
+                    self.assertIn("fortressgd_msg(FGD_MSG_SIG_SPARSE)", patched)
                 self.assertTrue((work / "core" / "fortressgd_ed25519.cpp").is_file())
                 # 0006: a -sig template holds each opened file to its signed index MD5.
                 pack_cpp = (work / "core" / "io" / "file_access_pack.cpp").read_text(encoding="utf-8")
-                self.assertIn("does not match the signed index", pack_cpp)
+                self.assertIn("fortressgd_msg(FGD_MSG_SIGNED_MD5)", pack_cpp)
                 self.assertIn("memcmp(fgd_md5, pf.md5, 16)", pack_cpp)
                 self.assertIn("f = Ref<FileAccess>();", pack_cpp)
                 log_lines.append(

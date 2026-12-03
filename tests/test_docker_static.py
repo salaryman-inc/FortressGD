@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -138,16 +139,21 @@ class DockerStaticTests(unittest.TestCase):
             self.assertIn(define, code)
         self.assertIn('FGD_DEFINES="$FGD_DEFINES FORTRESSGD_DIALECT"', code)
         self.assertNotIn("-DFORTRESSGD", code)  # cppdefines takes bare names
-        # The built binary must carry FORTRESSGD_SIGN_PACKS code, or the build fails.
-        message = "Pack signature check failed."
-        self.assertIn('grep -aqF "{0}" "$BIN"'.format(message), code)
+        # The built binary must carry FORTRESSGD_SIGN_PACKS code, or the build fails:
+        # the Ed25519 verifier's constant d, linked in only by that code. The check's
+        # copy must be the one 0005 ships.
+        self.assertIn('python3 - "$BIN" <<\'PY\' || err "template was built without', code)
+        limbs = re.search(r"FGD_D = \(([^)]*)\)", entry).group(1)
+        expected = [int(v, 16) for v in re.findall(r"0x([0-9a-f]+)", limbs)]
+        self.assertEqual(len(expected), 16)
         for tag in ("4.6.2", "4.7.2"):
             sig = (PKG / "patches" / tag / "0005-pack-signatures.patch").read_text(encoding="utf-8")
-            self.assertIn('"{0}"'.format(message), sig, msg=tag)
+            table = re.search(r"static const fgd_gf FGD_D = \{(.*?)\};", sig, re.S).group(1)
+            self.assertEqual([int(v, 16) for v in re.findall(r"0x([0-9a-f]+)", table)], expected, tag)
         # The Windows build also emits a .console.exe launcher, which sorts first.
         win_bin = next(line for line in code.splitlines() if "bin/godot.windows.template_release" in line)
         self.assertIn("grep -v '\\.console\\.exe$'", win_bin)
-        guard = code.index('grep -aqF "{0}"'.format(message))
+        guard = code.index('python3 - "$BIN"')
         self.assertLess(code.index('err "scons did not emit'), guard)
         self.assertLess(guard, code.index('cp "$BIN" "$OUT_DIR/$NAME"'))
 

@@ -1,6 +1,6 @@
 diff --git a/core/fortressgd_ed25519.h b/core/fortressgd_ed25519.h
 new file mode 100644
-index 0000000..e55b5f4
+index 0000000..5124027
 --- /dev/null
 +++ b/core/fortressgd_ed25519.h
 @@ -0,0 +1,11 @@
@@ -17,7 +17,7 @@ index 0000000..e55b5f4
 +int fortressgd_ed25519_verify(const uint8_t p_public[32], const uint8_t *p_msg, size_t p_msg_len, const uint8_t p_sig[64]);
 diff --git a/core/fortressgd_ed25519.cpp b/core/fortressgd_ed25519.cpp
 new file mode 100644
-index 0000000..e55b5f4
+index 0000000..b9cf27e
 --- /dev/null
 +++ b/core/fortressgd_ed25519.cpp
 @@ -0,0 +1,492 @@
@@ -514,7 +514,7 @@ index 0000000..e55b5f4
 +	return memcmp(rcheck, p_sig, 32) == 0 ? 1 : 0;
 +}
 diff --git a/core/io/file_access_pack.cpp b/core/io/file_access_pack.cpp
-index 11fc950..8b06bb9 100644
+index b145567..d67dd31 100644
 --- a/core/io/file_access_pack.cpp
 +++ b/core/io/file_access_pack.cpp
 @@ -36,2 +36,8 @@
@@ -536,20 +536,22 @@ index 11fc950..8b06bb9 100644
 +	Ref<FileAccess> fgd_raw = f;
 +#endif
  	if (version == PACK_FORMAT_VERSION_V3 || version == PACK_FORMAT_VERSION_V4) {
-@@ -318,2 +331,12 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+@@ -318,2 +331,14 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
  		}
 +#ifdef FORTRESSGD_SIGN_PACKS
 +		if (sparse_bundle && enc_directory && version == PACK_FORMAT_VERSION_V4) {
 +			// The salt occupies offset 40, where the signature would go. FortressGD
 +			// pack signatures do not support encrypted sparse bundles.
-+			ERR_FAIL_COND_V_MSG(FGD_REQUIRE_PACK_SIGNATURE, false, "Pack signatures are not supported for encrypted sparse bundles.");
++			if (FGD_REQUIRE_PACK_SIGNATURE) {
++				ERR_FAIL_V_MSG(false, fortressgd_msg(FGD_MSG_SIG_SPARSE));
++			}
 +		} else {
 +			f->get_buffer(fgd_sig, 64);
 +			fgd_dir_abs = (int64_t)dir_offset;
 +		}
 +#endif
  		f->seek(dir_offset);
-@@ -343,2 +366,12 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+@@ -343,2 +368,12 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
  
 +#ifdef FORTRESSGD_SIGN_PACKS
 +	struct FGDPackEntry {
@@ -562,7 +564,7 @@ index 11fc950..8b06bb9 100644
 +	Vector<FGDPackEntry> fgd_entries;
 +#endif
  	for (int i = 0; i < file_count; i++) {
-@@ -380,2 +413,12 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+@@ -380,2 +415,12 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
  
 +#ifdef FORTRESSGD_SIGN_PACKS
 +		// Register nothing until the index signature is verified below.
@@ -575,10 +577,10 @@ index 11fc950..8b06bb9 100644
 +		fgd_entries.push_back(fgd_entry);
 +#else
  		if (flags & PACK_FILE_REMOVAL) { // The file was removed.
-@@ -385,3 +428,50 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
+@@ -385,3 +430,61 @@ bool PackedSourcePCK::try_open_pack(const String &p_path, bool p_replace_files,
  		}
 +#endif
-+	}
+ 	}
 +#ifdef FORTRESSGD_SIGN_PACKS
 +	{
 +		bool fgd_sig_present = false;
@@ -589,14 +591,23 @@ index 11fc950..8b06bb9 100644
 +			}
 +		}
 +		if (FGD_REQUIRE_PACK_SIGNATURE) {
-+			ERR_FAIL_COND_V_MSG(fgd_dir_abs == 0, false, "Pack signature required, but this pack format has no signature field.");
-+			ERR_FAIL_COND_V_MSG(!fgd_sig_present, false, "Pack signature missing.");
++			// FortressGD's checks report through fortressgd_msg() and ERR_FAIL_V_MSG,
++			// never ERR_FAIL_COND_*: those macros compile the condition's source text
++			// into the binary, and a fixed string there names the patches (#20).
++			if (fgd_dir_abs == 0) {
++				ERR_FAIL_V_MSG(false, fortressgd_msg(FGD_MSG_SIG_NO_FIELD));
++			}
++			if (!fgd_sig_present) {
++				ERR_FAIL_V_MSG(false, fortressgd_msg(FGD_MSG_SIG_MISSING));
++			}
 +		}
 +		if (fgd_sig_present && fgd_dir_abs != 0) {
-+			// Signed message: "fortressgd.pack.sig.v1" + the on-disk directory bytes from
-+			// dir_abs to the end of the directory. An encrypted directory is the plaintext
-+			// u32 file_count, then the FileAccessEncrypted blob: md5[16], u64 length,
-+			// iv[16], ciphertext padded to 16 bytes. Matches core/pack.py index_bytes.
++			// Signed message: the on-disk directory bytes from dir_abs to the end of the
++			// directory, with no prefix: the signing key is derived for pack directories
++			// alone, and a fixed prefix would name the tool in every template. An
++			// encrypted directory is the plaintext u32 file_count, then the
++			// FileAccessEncrypted blob: md5[16], u64 length, iv[16], ciphertext padded
++			// to 16 bytes. Matches core/pack.py index_bytes.
 +			int64_t fgd_dir_end = 0;
 +			if (enc_directory) {
 +				fgd_raw->seek(fgd_dir_abs + 4 + 16);
@@ -607,14 +618,16 @@ index 11fc950..8b06bb9 100644
 +				fgd_dir_end = fgd_raw->get_position();
 +			}
 +			int64_t fgd_n = fgd_dir_end - fgd_dir_abs;
-+			ERR_FAIL_COND_V_MSG(fgd_n <= 0 || fgd_dir_end > (int64_t)fgd_raw->get_length(), false, "Pack signature check failed.");
-+			const uint8_t prefix[22] = { 'f', 'o', 'r', 't', 'r', 'e', 's', 's', 'g', 'd', '.', 'p', 'a', 'c', 'k', '.', 's', 'i', 'g', '.', 'v', '1' };
++			if (fgd_n <= 0 || fgd_dir_end > (int64_t)fgd_raw->get_length()) {
++				ERR_FAIL_V_MSG(false, fortressgd_msg(FGD_MSG_SIG_FAILED));
++			}
 +			Vector<uint8_t> msg;
-+			msg.resize(22 + fgd_n);
-+			memcpy(msg.ptrw(), prefix, 22);
++			msg.resize(fgd_n);
 +			fgd_raw->seek(fgd_dir_abs);
-+			fgd_raw->get_buffer(msg.ptrw() + 22, fgd_n);
-+			ERR_FAIL_COND_V_MSG(!fortressgd_ed25519_verify(FGD_PACK_PUBKEY, msg.ptr(), msg.size(), fgd_sig), false, "Pack signature check failed.");
++			fgd_raw->get_buffer(msg.ptrw(), fgd_n);
++			if (!fortressgd_ed25519_verify(FGD_PACK_PUBKEY, msg.ptr(), msg.size(), fgd_sig)) {
++				ERR_FAIL_V_MSG(false, fortressgd_msg(FGD_MSG_SIG_FAILED));
++			}
 +		}
 +	}
 +	for (const FGDPackEntry &fgd_e : fgd_entries) {
@@ -623,6 +636,6 @@ index 11fc950..8b06bb9 100644
 +		} else {
 +			PackedData::get_singleton()->add_path(p_path, fgd_e.path, file_base + fgd_e.ofs, fgd_e.size, fgd_e.md5, this, p_replace_files, (fgd_e.flags & PACK_FILE_ENCRYPTED), sparse_bundle, (fgd_e.flags & PACK_FILE_DELTA), salt);
 +		}
- 	}
++	}
 +#endif
  

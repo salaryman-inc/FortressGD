@@ -43,7 +43,11 @@ args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a and not a.startswi
 suffix = ".exe" if args["platform"] == "windows" else ""
 pathlib.Path("bin").mkdir(exist_ok=True)
 out = pathlib.Path("bin/godot.{{0}}.template_release.{{1}}{{2}}".format(args["platform"], args["arch"], suffix))
-out.write_bytes(b"fake template: Pack signature check failed.")
+# The entrypoint's guard looks for the Ed25519 constant d that FORTRESSGD_SIGN_PACKS links in.
+d = (0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+     0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203)
+import struct
+out.write_bytes(b"fake template: " + struct.pack("<16q", *d))
 """
 
 

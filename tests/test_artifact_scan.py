@@ -71,6 +71,14 @@ class AnchorsFileTests(unittest.TestCase):
                     self.assertTrue(any(text in line for line in removed), "no patch removes it")
                     self.assertFalse(any(text in line for line in added), "a patch adds it back")
 
+    def test_anchor_fragments_are_16_byte_pieces_of_every_tags_anchors(self) -> None:
+        anchors = load_anchors()
+        self.assertTrue(anchors["anchor_fragments"])
+        for piece in anchors["anchor_fragments"]:
+            self.assertEqual(len(piece.encode("utf-8")), 16, piece)
+            for tag in SUPPORTED_GODOT:
+                self.assertTrue(any(piece in text for text in anchor_strings(anchors, tag)), (tag, piece))
+
     def test_unknown_tag_uses_every_tags_anchors(self) -> None:
         anchors = load_anchors()
         union = anchor_strings(anchors, None)
@@ -108,9 +116,23 @@ class ScanBytesTests(unittest.TestCase):
         data = _random() + b"Can't open encrypted pack directory." + _random() + due + _random()
         on_462 = self._kinds(data, godot_tag="4.6.2")
         on_472 = self._kinds(data, godot_tag="4.7.2")
-        self.assertEqual([k for k, _ in on_462], [ANCHOR_STRING])
         self.assertEqual([k for k, _ in on_472], [ANCHOR_STRING, ANCHOR_STRING])
         self.assertIn("due to error", on_472[1][1])
+        # 4.6.2 has no "due to error" anchor, but the string still holds its pieces.
+        self.assertEqual(on_462[0], (ANCHOR_STRING, '"Can\'t open encrypted pack directory."'))
+        self.assertEqual(on_462[1], (ANCHOR_STRING, 'piece "Can\'t open encry"'))
+
+    def test_anchor_folded_into_16_byte_constants(self) -> None:
+        # What generator v4 templates held: the fixed-XOR anchor folded by the
+        # optimizer into 16-byte constants, stored apart from each other.
+        anchor = b"Can't open encrypted pack directory."
+        pieces = [anchor[i : i + 16] for i in range(0, len(anchor), 16)]
+        data = _random() + pieces[1] + _random(64) + pieces[0] + _random(64) + pieces[2] + _random()
+        self.assertNotIn(anchor, data)
+        self.assertEqual(
+            self._kinds(data),
+            [(ANCHOR_STRING, 'piece "pted pack direct"'), (ANCHOR_STRING, 'piece "Can\'t open encry"')],
+        )
 
     def test_every_form_of_every_secret_material(self) -> None:
         materials = {

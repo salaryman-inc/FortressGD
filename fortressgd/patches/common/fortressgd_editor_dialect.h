@@ -129,6 +129,37 @@ inline void fgd_derive_key(uint8_t r_key[32]) {
 	memset(r_key, 0, 32);
 }
 
+/* The messages a template decodes in fgd_message() (fortressgd_gen_api.h). The
+ * editor never ships, so it keeps them as plain text. Ids and texts must match
+ * fortressgd/generator/messages.py. */
+#define FGD_MESSAGE_MAX 96
+enum {
+	FGD_MSG_ENC_DIR = 0,
+	FGD_MSG_ENC_FILE = 1,
+	FGD_MSG_ENC_FILE_ERR = 2,
+	FGD_MSG_SIG_SPARSE = 3,
+	FGD_MSG_SIG_NO_FIELD = 4,
+	FGD_MSG_SIG_MISSING = 5,
+	FGD_MSG_SIG_FAILED = 6,
+	FGD_MSG_SIGNED_MD5 = 7,
+};
+inline void fgd_message(uint32_t p_id, char r_msg[FGD_MESSAGE_MAX]) {
+	static const char *const messages[] = {
+		"Can't open encrypted pack directory.",
+		"Can't open encrypted pack-referenced file \"%s\" from pack \"%s\".",
+		"Can't open encrypted pack-referenced file \"%s\" from pack \"%s\" due to error \"%s\".",
+		"Pack signatures are not supported for encrypted sparse bundles.",
+		"Pack signature required, but this pack format has no signature field.",
+		"Pack signature missing.",
+		"Pack signature check failed.",
+		"File \"%s\" does not match the signed index of pack \"%s\".",
+	};
+	r_msg[0] = 0;
+	if (p_id < sizeof(messages) / sizeof(messages[0])) {
+		snprintf(r_msg, FGD_MESSAGE_MAX, "%s", messages[p_id]);
+	}
+}
+
 /* The editor is built without FORTRESSGD_SIGN_PACKS; `fortressgd export` signs
  * packs itself. These only satisfy the patches that name them. */
 static const uint8_t FGD_PACK_PUBKEY[32] = {};

@@ -47,3 +47,24 @@ void fgd_opcode_tables(uint16_t r_map[FGD_OPCODE_COUNT], uint16_t r_unmap[FGD_OP
 
 // The 32-byte Ed25519 public key that signed packs are verified against.
 void fgd_pack_pubkey(uint8_t r_pubkey[32]);
+
+// FortressGD's own runtime messages, the ones the patches print when a pack does
+// not open or a signature check fails. The generated code stores them encoded
+// like every other value, so a template holds no fixed FortressGD string and none
+// of the stock messages KeyDot-class scanners use as anchors (#20). The ids and
+// texts are fortressgd/generator/messages.py; the editor's copy in
+// fortressgd_editor_dialect.h must match.
+#define FGD_MESSAGE_MAX 96
+enum {
+	FGD_MSG_ENC_DIR = 0,
+	FGD_MSG_ENC_FILE = 1,
+	FGD_MSG_ENC_FILE_ERR = 2,
+	FGD_MSG_SIG_SPARSE = 3,
+	FGD_MSG_SIG_NO_FIELD = 4,
+	FGD_MSG_SIG_MISSING = 5,
+	FGD_MSG_SIG_FAILED = 6,
+	FGD_MSG_SIGNED_MD5 = 7,
+};
+
+// Write message p_id, NUL-terminated, into r_msg. An unknown id writes "".
+void fgd_message(uint32_t p_id, char r_msg[FGD_MESSAGE_MAX]);

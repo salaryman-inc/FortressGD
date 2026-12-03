@@ -207,7 +207,9 @@ class TemplatesExportCliTests(unittest.TestCase):
             (root / "export_presets.cfg").write_text(presets, encoding="utf-8")
             self._cache_linux_template(root)
             seen = self._export_and_read_presets_seen_by_godot(root)
-            self.assertIn('encryption_include_filters="*.gdc, *.tscn"', seen)
+            # project.binary is always added: it holds the fortressgd_production
+            # feature tag and the plugin path, which name the tool (#20).
+            self.assertIn('encryption_include_filters="*.gdc, *.tscn, project.binary"', seen)
             self.assertNotIn('encryption_include_filters="*"', seen)
             self.assertEqual((root / "export_presets.cfg").read_text(encoding="utf-8"), presets)
 
@@ -399,6 +401,22 @@ class TemplatesExportCliTests(unittest.TestCase):
             leak = self._export_with_stub(root, FGD_STUB_SIBLING="1", FGD_STUB_FILES="main.tscn,x.gd")
             self.assertEqual(leak.returncode, 2, leak.stdout + leak.stderr)
             self.assertIn("x.gd", leak.stderr)
+
+    def test_export_verify_scans_the_executable_next_to_the_pack(self) -> None:
+        # #20: the template next to a separate pack must not name the tool or hold
+        # a KeyDot anchor, whole or in a 16-byte piece.
+        for planted, kind in (
+            ("FortressGD", "fingerprint"),
+            ("Can't open encrypted pack directory.", "anchor-string"),
+            ("Can't open encry", "anchor-string"),
+        ):
+            with self.subTest(planted=planted), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, False)
+                proc = self._export_with_stub(root, FGD_STUB_SIBLING="1", FGD_STUB_EXE_TEXT=planted)
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertIn("game.x86_64 at offset", proc.stderr)
+                self.assertIn(kind, proc.stderr)
 
     def test_export_verify_without_any_pack_names_both_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -20,6 +20,8 @@ Environment switches (set by the test before running `fortressgd export`):
 - FGD_STUB_SIBLING=1: write a pack-less executable at the output path and the
   pack next to it as <stem>.pck (non-embedded Linux/Windows export).
 - FGD_STUB_NO_ARTIFACT=1: write nothing.
+- FGD_STUB_EXE_TEXT: with FGD_STUB_SIBLING=1, text to put in the executable (a
+  planted fingerprint or anchor string).
 """
 
 from __future__ import annotations
@@ -89,7 +91,8 @@ def write_artifact(argv: list[str]) -> None:
     files = [f for f in os.environ.get("FGD_STUB_FILES", "main.tscn,main.gdc").split(",") if f]
     pack = build_pack(root, files)
     if os.environ.get("FGD_STUB_SIBLING") == "1":
-        out.write_bytes(b"\x7fELF stub executable without an embedded pack")
+        planted = os.environ.get("FGD_STUB_EXE_TEXT", "").encode("utf-8")
+        out.write_bytes(b"\x7fELF stub executable without an embedded pack " + planted)
         out.with_suffix(".pck").write_bytes(pack)
     else:
         out.write_bytes(pack)
