@@ -9,6 +9,7 @@ If any differs, templates cannot open their own packs.
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -21,6 +22,8 @@ from fortressgd.generator.opcode_map import FGD_OPCODE_COUNT
 
 _API_HEADER = Path(__file__).resolve().parents[1] / "fortressgd" / "patches" / "common" / "fortressgd_gen_api.h"
 _COMPILERS = [c for c in ("g++", "clang++") if shutil.which(c)]
+# One statement of the load copy in a decode function: b[j] = enc[j];
+_LOAD = re.compile(r"\bb\[(\d+)\] = enc\[\1\];")
 
 _MAIN = """
 #include <cstdio>
@@ -104,6 +107,50 @@ class RenderTests(unittest.TestCase):
             if seen == set(markers):
                 break
         self.assertEqual(seen, set(markers), "forms never emitted: {0}".format(set(markers) - seen))
+
+    @staticmethod
+    def _key_piece_loads(src: str) -> list[list[int]]:
+        """The order each key piece's decode function copies its stored bytes in."""
+        orders: list[list[int]] = []
+        current: list[int] | None = None
+        for line in src.splitlines():
+            if re.match(r"^static void fgd__k\d+\(", line):
+                current = []
+                orders.append(current)
+            elif line == "}":
+                current = None
+            elif current is not None:
+                current.extend(int(j) for j in _LOAD.findall(line))
+        return orders
+
+    def test_every_load_copy_is_a_full_permutation(self) -> None:
+        src = render_gen_cpp(self.secret, "4.7.2")
+        for name, length in re.findall(r"^static void (fgd__\w+)\(uint8_t out\[(\d+)\]\) \{$", src, re.M):
+            body = src.split("static void {0}(".format(name), 1)[1].split("\n}", 1)[0]
+            order = [int(j) for j in _LOAD.findall(body)]
+            self.assertEqual(sorted(order), list(range(int(length))), name)
+
+    def test_builds_do_not_share_long_load_runs(self) -> None:
+        # Regression for e2e run 47036105458: two builds of one secret (epochs 0
+        # and 1) each had a 19-byte key piece copied in ascending order, and the
+        # copies compiled to 38 identical instructions. Two instructions per byte,
+        # so 10 bytes copied in the same order would exceed the e2e limit of 20.
+        worst = 0
+        for n in range(150):
+            secret = bytes((n * 53 + i * 7 + 1) & 0xFF for i in range(SECRET_BYTES))
+            a = self._key_piece_loads(render_gen_cpp(secret, "4.7.2", None, 0))
+            a1 = self._key_piece_loads(render_gen_cpp(secret, "4.7.2", None, 1))
+            for x in a:
+                for y in a1:
+                    if len(x) != len(y):
+                        continue
+                    for i in range(len(x)):
+                        for j in range(len(y)):
+                            k = 0
+                            while i + k < len(x) and j + k < len(y) and x[i + k] == y[j + k]:
+                                k += 1
+                            worst = max(worst, k)
+        self.assertLess(worst, 10)
 
 
 class CompiledEndToEndTests(unittest.TestCase):

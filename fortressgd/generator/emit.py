@@ -12,8 +12,11 @@ only the C++ text — the loop direction, an equal arithmetic expression, a litt
 unrolling — never what the op computes, so the same operation on the same length
 compiles to different instructions across builds. For each kind there are exactly
 ``opchain.OP_FORM_COUNTS[kind]`` forms; ``_FORMS`` below lists them, and a test
-asserts the two agree. The copy that loads the encoded bytes is itself emitted in
-a seed-chosen shape, so builds do not share that loop either.
+asserts the two agree. The copy that loads the encoded bytes is written out one
+statement per byte, in a seed-chosen order. The loads are volatile, so the compiler
+keeps that order, and two builds' copies of equal-length values share at most a
+few instructions. (A loop shape is not enough there: fully unrolled, a forward
+loop and a two-at-a-time loop compile to the same instructions.)
 
 This file only formats C++ text from a chain; the chain and the values come from
 the caller. The tests compile the output with every C++ compiler on PATH and
@@ -212,12 +215,21 @@ def _emit_op(op: Op, idx: int, length: int) -> list[str]:
     return forms[op.form % len(forms)](op, idx, length)
 
 
-def emit_decode_fn(name: str, plain: bytes, chain: list[Op], load_form: int = 0) -> str:
+def _load_statements(length: int, order: list[int]) -> list[str]:
+    """``b[j] = enc[j];`` for every j, in ``order``, eight to a line."""
+    if sorted(order) != list(range(length)):
+        raise ValueError("load order must be a permutation of range({0})".format(length))
+    stmts = ["b[{0}] = enc[{0}];".format(j) for j in order]
+    return ["\t" + " ".join(stmts[i : i + 8]) for i in range(0, len(stmts), 8)]
+
+
+def emit_decode_fn(name: str, plain: bytes, chain: list[Op], load_order: list[int] | None = None) -> str:
     """A static C++ function ``void <name>(uint8_t out[L])`` that yields ``plain``.
 
     The embedded bytes are the encoded form; the body runs the chain to decode.
-    ``load_form`` picks the shape of the copy that loads the encoded bytes into the
-    working buffer, so two builds do not share that loop either.
+    ``load_order`` is the order, a permutation of range(L), in which the encoded
+    bytes are copied into the working buffer (default: ascending). The generator
+    draws it from the code seed, so two builds do not share that copy.
     """
     length = len(plain)
     stored = encode_value(plain, chain)
@@ -225,8 +237,7 @@ def emit_decode_fn(name: str, plain: bytes, chain: list[Op], load_form: int = 0)
     out.append("static void {0}(uint8_t out[{1}]) {{".format(name, length))
     out.append(_vol_array("enc", stored))
     out.append("\tuint8_t b[{0}];".format(length))
-    load = _ELEMENTWISE_SHAPES[load_form % len(_ELEMENTWISE_SHAPES)]
-    out.extend(load(length, lambda ix: "b[{0}] = enc[{0}];".format(ix)))
+    out.extend(_load_statements(length, list(range(length)) if load_order is None else list(load_order)))
     for idx, op in enumerate(chain):
         out.extend(_emit_op(op, idx, length))
     out.append("\tfor (int i = 0; i < {0}; i++) out[i] = b[i];".format(length))

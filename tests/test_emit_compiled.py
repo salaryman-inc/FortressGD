@@ -109,7 +109,9 @@ class EmitCompiledTests(unittest.TestCase):
                     op = _op_for(kind, form, length)
                     plain = bytes((i * 29 + n) & 0xFF for i in range(length))
                     name = "fgd_f{0}".format(n)
-                    fns.append(emit_decode_fn(name, plain, [op], load_form=n % 3))
+                    # A load order that differs per case: i*5+n is a permutation for these lengths.
+                    order = [(i * 5 + n) % length for i in range(length)]
+                    fns.append(emit_decode_fn(name, plain, [op], order))
                     self.assertEqual(decode_value(encode_value(plain, [op]), [op]), plain)
                     cases.append((name, plain))
                     n += 1

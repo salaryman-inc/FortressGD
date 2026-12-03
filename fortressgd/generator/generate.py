@@ -67,8 +67,8 @@ def plaintext_values(
 def _decoder(stream: CodeStream, name: str, plain: bytes, info: bytes) -> str:
     inner = CodeStream(stream.read(32), info)
     chain = build_chain(inner, len(plain))
-    load_form = inner.randbelow(3)  # shape of the copy that loads the encoded bytes
-    return emit_decode_fn(name, plain, chain, load_form)
+    load_order = inner.permutation(len(plain))  # order the encoded bytes are copied in
+    return emit_decode_fn(name, plain, chain, load_order)
 
 
 def render_gen_cpp(
