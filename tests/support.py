@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import math
 import os
+import random
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,12 +60,83 @@ UPSTREAM_FILES = (
 UPSTREAM_RAW = "https://raw.githubusercontent.com/godotengine/godot/{tag}-stable/{path}"
 
 
+# raw.githubusercontent.com rate-limits unauthenticated clients, and CI starts
+# several jobs at once that all fetch the same files, so retry transient
+# failures instead of failing the run on the first 429.
+DOWNLOAD_ATTEMPTS = 5
+DOWNLOAD_BACKOFF_BASE = 1.0  # seconds before the first retry, doubled each time
+DOWNLOAD_RETRY_AFTER_CAP = 60.0  # longest Retry-After we are willing to wait
+
+
+def _retry_after_seconds(err: BaseException) -> float | None:
+    """Seconds from an HTTPError's Retry-After header, or None if absent or not a number."""
+    headers = getattr(err, "headers", None)
+    value = headers.get("Retry-After") if headers is not None else None
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    if not math.isfinite(seconds):
+        return None
+    return min(max(seconds, 0.0), DOWNLOAD_RETRY_AFTER_CAP)
+
+
+def _download_retry_delay(attempt: int, err: BaseException) -> float:
+    """Wait before retry number `attempt` (1-based): Retry-After, else backoff plus jitter."""
+    retry_after = _retry_after_seconds(err)
+    if retry_after is not None:
+        return retry_after
+    backoff = DOWNLOAD_BACKOFF_BASE * (2 ** (attempt - 1))
+    return backoff + random.uniform(0, backoff)
+
+
+def _is_transient_download_error(err: BaseException) -> bool:
+    from http.client import HTTPException
+    from urllib.error import HTTPError, URLError
+
+    if isinstance(err, HTTPError):
+        return err.code == 429 or 500 <= err.code <= 599
+    # URLError wraps refused/reset connections and connect timeouts; the rest
+    # cover a connection dropped or timed out while reading the body
+    # (socket.timeout is only an alias of TimeoutError from Python 3.10).
+    return isinstance(
+        err, (URLError, HTTPException, ConnectionError, TimeoutError, socket.timeout)
+    )
+
+
 def download_upstream_file(tag: str, rel: str, dest: Path) -> None:
+    """Fetch one upstream Godot source file into `dest`, retrying transient failures.
+
+    Retries HTTP 429 and 5xx, connection errors and timeouts, up to
+    DOWNLOAD_ATTEMPTS attempts in all, then re-raises the last error. `dest` is
+    written only once the whole body has been read.
+    """
     from urllib.request import urlopen
 
+    url = UPSTREAM_RAW.format(tag=tag, path=rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with urlopen(UPSTREAM_RAW.format(tag=tag, path=rel), timeout=60) as resp:
-        dest.write_bytes(resp.read())
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            with urlopen(url, timeout=60) as resp:
+                data = resp.read()
+            break
+        except Exception as err:
+            if attempt >= DOWNLOAD_ATTEMPTS or not _is_transient_download_error(err):
+                raise
+            delay = _download_retry_delay(attempt, err)
+            print(
+                f"download {url} failed ({err}); retry {attempt}/{DOWNLOAD_ATTEMPTS - 1} in {delay:.1f}s",
+                file=sys.stderr,
+            )
+            close = getattr(err, "close", None)
+            if callable(close):
+                close()
+            time.sleep(delay)
+    tmp = dest.with_name(dest.name + ".part")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
 
 
 def download_upstream_pack_cpp(tag: str, dest: Path) -> None:
