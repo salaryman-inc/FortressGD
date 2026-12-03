@@ -1,12 +1,13 @@
-"""Verify: stock GDPC leak-check, dialect parse, nameless bytecode, pack signatures."""
+"""Verify: stock GDPC leak-check, dialect parse, byte scan, nameless bytecode, pack signatures."""
 
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
+from fortressgd.core.artifact_scan import ScanHit, format_hits, scan_bytes
 from fortressgd.core.config import key_epoch
 from fortressgd.core.errors import NEXT_DOCTOR, NEXT_SECRET, NEXT_VERIFY, VerifyError
 from fortressgd.core.filters import (
@@ -57,6 +58,7 @@ class VerifyResult:
     leaks: list[Leak]
     dialect: bool = False
     stock_failed: bool = False
+    scan_hits: list[ScanHit] = field(default_factory=list)
 
 
 def verify_artifact(
@@ -70,6 +72,7 @@ def verify_artifact(
     nameless_bytecode: bool = False,
     sign_packs: bool = False,
     key_epoch: int = 0,
+    executable: Path | None = None,
 ) -> VerifyResult:
     """
     List packed paths and report §6.3 leaks.
@@ -78,6 +81,12 @@ def verify_artifact(
     dialect=True: FortressGD dialect + derived key must succeed; stock GDPC must fail.
     nameless_bytecode: fail if packed .gdc still has debug name tables.
     sign_packs: require a valid Ed25519 signature over the pack index.
+    executable: also byte-scan this file (the game executable) like the artifact.
+
+    The artifact, and the executable when given, are scanned for secret material
+    (when the secret is known); in a protected build (dialect, or an encrypted
+    directory) for FortressGD fingerprints and KeyDot anchor strings too; and in a
+    dialect build for a stock GDPC header.
     """
     artifact = Path(path)
     if artifact.is_dir():
@@ -129,14 +138,30 @@ def verify_artifact(
     )
     leaks += _shader_source_leaks(data, listing, include, body_key)
     leaks += _plaintext_body_leaks(listing, include)
+    scan = dict(
+        protected=dialect or listing.dir_encrypted,
+        secret=secret,
+        godot_tag=godot_tag,
+        key_epoch=key_epoch,
+        stock_gdpc=dialect,
+    )
+    scan_hits = scan_bytes(data, file=artifact.name, **scan)
+    if executable is not None:
+        exe = Path(executable)
+        try:
+            exe_data = exe.read_bytes()
+        except OSError as exc:
+            raise PackError("cannot read {0}: {1}".format(exe, exc), NEXT_VERIFY) from exc
+        scan_hits += scan_bytes(exe_data, file=exe.name, **scan)
     result = VerifyResult(
         artifact=artifact,
         paths=packed,
         leaks=leaks,
         dialect=dialect,
         stock_failed=stock_failed,
+        scan_hits=scan_hits,
     )
-    if result.leaks:
+    if result.leaks or result.scan_hits:
         return result
 
     if nameless_bytecode:
@@ -347,12 +372,15 @@ def config_needs_secret(cfg: dict) -> bool:
     return bool(production.get("dialect", False)) or bool(production.get("sign_packs", False))
 
 
-def verify_with_config(artifact: Path, cfg: dict, secret: bytes | None) -> VerifyResult:
+def verify_with_config(
+    artifact: Path, cfg: dict, secret: bytes | None, *, executable: Path | None = None
+) -> VerifyResult:
     """
     Verify an artifact the way `.fortressgd.toml` asks. Shared by `fortressgd verify`
     and `fortressgd export` (verify_on_export) so the two cannot drift apart.
 
-    Raises the leak VerifyError from format_verify_leaks when excluded paths are packed.
+    Raises the leak VerifyError from format_verify_leaks when excluded paths are packed
+    or the byte scan finds something.
     """
     production = cfg.get("production") or {}
     dialect = bool(production.get("dialect", False))
@@ -373,8 +401,9 @@ def verify_with_config(artifact: Path, cfg: dict, secret: bytes | None) -> Verif
         nameless_bytecode=bool(production.get("nameless_bytecode", False)),
         sign_packs=bool(production.get("sign_packs", False)),
         key_epoch=key_epoch(cfg),
+        executable=executable,
     )
-    if result.leaks:
+    if result.leaks or result.scan_hits:
         raise format_verify_leaks(result)
     return result
 
@@ -386,7 +415,12 @@ def format_verify_ok(result: VerifyResult) -> str:
 
 
 def format_verify_leaks(result: VerifyResult) -> VerifyError:
-    lines = ["leaked or unencrypted file(s) in {0}".format(result.artifact.name)]
-    for leak in result.leaks:
-        lines.append("  {0} ({1})".format(leak.path, leak.pattern))
+    lines: list[str] = []
+    if result.leaks:
+        lines.append("leaked or unencrypted file(s) in {0}".format(result.artifact.name))
+        for leak in result.leaks:
+            lines.append("  {0} ({1})".format(leak.path, leak.pattern))
+    if result.scan_hits:
+        lines.append("bytes that must not ship (fingerprint, secret material, stock magic, anchor string):")
+        lines.extend(format_hits(result.scan_hits))
     return VerifyError("\n".join(lines), NEXT_DOCTOR)

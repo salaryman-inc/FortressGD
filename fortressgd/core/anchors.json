@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "note": "Byte patterns `fortressgd verify` fails on (DESIGN.md §10). fingerprints name FortressGD; each is matched exactly, as ASCII and as UTF-16LE, so list every letter case to catch. anchor_strings are the stock Godot strings KeyDot-class scanners key on; 0001-key-derive.patch removes each one from the template, and tests check that it still does. Every pattern is at least 8 bytes, so random bytes in an encrypted pack do not match it by chance.",
+  "fingerprints": [
+    "fortressgd",
+    "FortressGD",
+    "Fortressgd",
+    "FORTRESSGD"
+  ],
+  "anchor_strings": {
+    "4.6.2": [
+      "Can't open encrypted pack directory.",
+      "Can't open encrypted pack-referenced file \"%s\" from pack \"%s\"."
+    ],
+    "4.7.2": [
+      "Can't open encrypted pack directory.",
+      "Can't open encrypted pack-referenced file \"%s\" from pack \"%s\".",
+      "Can't open encrypted pack-referenced file \"%s\" from pack \"%s\" due to error \"%s\"."
+    ]
+  }
+}

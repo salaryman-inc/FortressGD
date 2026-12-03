@@ -80,6 +80,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="list packed paths (stock GDPC, or dialect + derived key); fail on §6.3 leaks",
     )
     ver.add_argument("artifact", help="PATH.pck or PATH.exe")
+    ver.add_argument(
+        "--executable",
+        default=None,
+        help="also scan the game executable for fingerprints, secret material, stock magics and anchor strings",
+    )
     ver.add_argument("--secret-file", default=argparse.SUPPRESS, help=secret_file_help)
 
     tmpl = sub.add_parser("templates", help="build or list FortressGD export templates")
@@ -213,7 +218,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
     if config_needs_secret(cfg) or present["state"] == "present":
         hex_secret = load_secret_hex(secret_file=secret_file, environ=os.environ, cwd=Path.cwd())
         secret = secret_bytes_from_hex(hex_secret)
-    result = verify_with_config(artifact, cfg, secret)
+    executable = Path(args.executable) if args.executable else None
+    result = verify_with_config(artifact, cfg, secret, executable=executable)
     sys.stdout.write(format_verify_ok(result) + "\n")
     return 0
 
