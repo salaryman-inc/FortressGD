@@ -209,13 +209,14 @@ jobs:
             exit 1
           fi
       # Both shader minifiers agree, minified shaders compile to the same uniforms
-      # as the originals, and an editor export packs them minified (#32).
-      - name: Shader minifier under Godot
+      # as the originals, and an editor export packs them minified (#32) and puts
+      # back every script it mangled, byte for byte, even when it aborts.
+      - name: Shader minifier and editor exports under Godot
         env:
           FORTRESSGD_GODOT_TESTS: "1"
         run: |
           set -euo pipefail
-          python -m unittest -v tests.test_shader_minify 2>&1 | tee "$RUNNER_TEMP/shaders.log"
+          python -m unittest -v tests.test_shader_minify tests.test_editor_export 2>&1 | tee "$RUNNER_TEMP/shaders.log"
           if grep -q "skipped" "$RUNNER_TEMP/shaders.log"; then
             echo "error: a Godot shader test was skipped" >&2
             exit 1

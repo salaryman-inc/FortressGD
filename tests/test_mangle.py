@@ -483,6 +483,60 @@ class MangleExportPathTests(unittest.TestCase):
             self.assertNotIn(secret_hex, presets)
             self.assertEqual(presets, PRESETS)
 
+    def test_cli_export_restores_scripts_and_presets_byte_for_byte(self) -> None:
+        # Text-mode reads normalize line ends, so restoring from them turned CRLF
+        # files into LF. A BOM and CRLF must come back exactly.
+        script = ("\ufeff" + SAMPLE_SCRIPT.replace("\n", "\r\n")).encode("utf-8")
+        presets = PRESETS.replace("\n", "\r\n").encode("utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, mangle=True, script=None)
+            (root / "player.gd").write_bytes(script)
+            (root / "export_presets.cfg").write_bytes(presets)
+            bindir = root / "bin"
+            log = root / "godot-mangle.json"
+            _write_godot_stub_bin(bindir, log)
+            env = base_env()
+            env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+            proc = run_fortressgd("export", "--preset", "Linux", cwd=root, env=env)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            seen = json.loads(log.read_text(encoding="utf-8"))["scripts"]["player.gd"]
+            self.assertNotIn("my_attack", seen)
+            self.assertEqual((root / "player.gd").read_bytes(), script)
+            self.assertEqual((root / "export_presets.cfg").read_bytes(), presets)
+
+    def test_failure_before_godot_leaves_scripts_and_presets_untouched(self) -> None:
+        # The mangled scripts used to be written before the try that restores
+        # them, so an error in between left them mangled on disk.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, mangle=True, script=SAMPLE_SCRIPT)
+            (root / "build").write_text("a file where the output folder should go", encoding="utf-8")
+            bindir = root / "bin"
+            log = root / "godot-mangle.json"
+            _write_godot_stub_bin(bindir, log)
+            env = base_env()
+            env["PATH"] = str(bindir) + os.pathsep + env.get("PATH", "")
+            proc = run_fortressgd("export", "--preset", "Linux", cwd=root, env=env)
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            self.assertIn("cannot create the output folder", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertFalse(log.exists(), "Godot must not run")
+            self.assertEqual((root / "player.gd").read_text(encoding="utf-8"), SAMPLE_SCRIPT)
+            self.assertEqual((root / "export_presets.cfg").read_text(encoding="utf-8"), PRESETS)
+
+    def test_restore_writes_every_file_and_names_the_ones_it_could_not(self) -> None:
+        from fortressgd.core.export import _restore_files
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocked = root / "blocked.gd"
+            blocked.mkdir()  # a folder: writing it fails, even as root
+            ok = root / "ok.gd"
+            ok.write_bytes(b"mangled")
+            failed = _restore_files({blocked: b"original", ok: b"original\r\n"})
+            self.assertEqual(len(failed), 1)
+            self.assertIn(str(blocked), failed[0])
+            self.assertEqual(ok.read_bytes(), b"original\r\n")
+
     def test_write_export_source_map_is_what_export_calls(self) -> None:
         src = inspect.getsource(export_preset)
         self.assertIn("write_export_source_map", src)

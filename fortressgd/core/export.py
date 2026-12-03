@@ -263,6 +263,26 @@ def minified_shader_files(root: Path) -> dict[Path, tuple[bytes, bytes]]:
     return out
 
 
+def _text_lf(raw: bytes, rel: str) -> str:
+    """UTF-8 text with \r\n and \r turned into \n, as Path.read_text gives it."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise UserError("cannot read {0}: not UTF-8".format(rel), NEXT_EXPORT)
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _restore_files(backups: dict[Path, bytes]) -> list[str]:
+    """Write every backup back, even after one fails; returns the ones that failed."""
+    failed: list[str] = []
+    for path, data in backups.items():
+        try:
+            path.write_bytes(data)
+        except OSError as exc:
+            failed.append("{0} ({1})".format(path, exc.strerror or exc))
+    return failed
+
+
 def _production_sign_packs(cfg: dict[str, Any]) -> bool:
     production = cfg.get("production") or {}
     return bool(production.get("sign_packs", False))
@@ -400,6 +420,9 @@ def export_preset(
     presets_path = root / PRESETS_NAME
     if not presets_path.is_file():
         raise UserError("missing {0}".format(PRESETS_NAME), NEXT_EXPORT)
+    # Restored byte for byte after the export: the text read here has its line
+    # ends normalized, and writing it back would change a CRLF file.
+    presets_bytes = presets_path.read_bytes()
     original = presets_path.read_text(encoding="utf-8")
     presets = parse_export_presets(original)
     preset = find_preset(presets, preset_name)
@@ -509,18 +532,20 @@ def export_preset(
     # anything, so a bad shader leaves every file as it was.
     minify_on = _production_minify_shaders(cfg)
     shader_rewrites = minified_shader_files(root) if minify_on else {}
-    shader_backups: dict[Path, bytes] = {}
+    # Every project file changed for Godot's run: {path: (original bytes, bytes
+    # Godot sees)}. Nothing is written before the try below, and its finally
+    # puts back the original bytes of each file it wrote.
+    rewrites: dict[Path, tuple[bytes, bytes]] = {}
     warnings: list[str] = []
     if dotnet_warning:
         warnings.append(dotnet_warning[len("warning: "):])
-    script_backups: dict[Path, str] = {}
     identifier_map: dict[str, str] = {}
     if mangle_on:
-        gd_paths = iter_gdscript_files(root)
-        sources = {
-            p.resolve().relative_to(root).as_posix(): p.read_text(encoding="utf-8")
-            for p in gd_paths
+        raw_sources = {
+            p.resolve().relative_to(root).as_posix(): p.read_bytes() for p in iter_gdscript_files(root)
         }
+        # The mangler reads text with \n line ends, as read_text would give it.
+        sources = {rel: _text_lf(raw, rel) for rel, raw in raw_sources.items()}
         mangled_sources, identifier_map = mangle_scripts(
             sources,
             mangle_key=derive_mangle_key(secret),
@@ -535,25 +560,33 @@ def export_preset(
             for rel in binary_resource_paths(root)
         )
         for rel, text in mangled_sources.items():
-            path = root / rel
-            original_src = sources[rel]
-            if text != original_src:
-                script_backups[path] = original_src
-                path.write_text(text, encoding="utf-8")
+            if text != sources[rel]:
+                rewrites[root / rel] = (raw_sources[rel], text.encode("utf-8"))
         child_env["FORTRESSGD_CLI_EXPORT"] = "1"
     if minify_on:
+        rewrites.update(shader_rewrites)
         child_env["FORTRESSGD_CLI_EXPORT"] = "1"
 
     if output_file is not None:
         # Godot's headless export fails with "The given export path doesn't exist"
         # when the output folder is missing; it never creates it.
-        output_file.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            output_file.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise UserError(
+                "cannot create the output folder {0}: {1}".format(output_file.parent, exc.strerror or exc),
+                NEXT_EXPORT,
+            )
 
-    presets_path.write_text(modified, encoding="utf-8")
+    backups: dict[Path, bytes] = {}
     try:
-        for path, (original_bytes, minified_bytes) in shader_rewrites.items():
-            shader_backups[path] = original_bytes
-            path.write_bytes(minified_bytes)
+        # The presets go first, so they are also restored first: they hold the
+        # derived key until then.
+        for path, (before, during) in [(presets_path, (presets_bytes, modified.encode("utf-8")))] + list(
+            rewrites.items()
+        ):
+            backups[path] = before
+            path.write_bytes(during)
         proc = subprocess.run(cmd, cwd=str(root), env=child_env, capture_output=True, text=True)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip()
@@ -562,11 +595,7 @@ def export_preset(
                 NEXT_EXPORT,
             )
     finally:
-        presets_path.write_text(original, encoding="utf-8")
-        for path, original_src in script_backups.items():
-            path.write_text(original_src, encoding="utf-8")
-        for path, original_bytes in shader_backups.items():
-            path.write_bytes(original_bytes)
+        unrestored = _restore_files(backups)
         if cred_existed and cred_backup is not None:
             cred_path.parent.mkdir(parents=True, exist_ok=True)
             cred_path.write_bytes(cred_backup)
@@ -575,6 +604,13 @@ def export_preset(
                 cred_path.unlink()
             except OSError:
                 pass
+        if unrestored:
+            raise UserError(
+                "could not restore {0} after the export; restore them from version control".format(
+                    ", ".join(unrestored)
+                ),
+                NEXT_EXPORT,
+            )
 
     restored = presets_path.read_text(encoding="utf-8")
     if derived_hex in restored or hex_secret in restored:

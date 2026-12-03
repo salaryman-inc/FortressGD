@@ -170,7 +170,9 @@ static func collect_scan_only_names(sources: Array) -> Dictionary:
 
 
 static func apply_project(key: String) -> Dictionary:
-	## Returns { ok, error, backups, mapping }. backups: path -> original text.
+	## Returns { ok, error, backups, mapping }. backups: path -> the file's
+	## original bytes, so restore() puts back BOMs, line ends and any bytes that
+	## are not valid UTF-8 exactly as they were.
 	var files := {}
 	var backups := {}
 	for path in list_gdscript_files():
@@ -194,7 +196,7 @@ static func apply_project(key: String) -> Dictionary:
 		var rewritten: String = sources[path]
 		var original: String = str(files[path])
 		if rewritten != original:
-			backups[path] = original
+			backups[path] = FileAccess.get_file_as_bytes(path)
 			var fh := FileAccess.open(path, FileAccess.WRITE)
 			if fh == null:
 				restore(backups)
@@ -243,12 +245,15 @@ static func mangle_sources(files: Dictionary, key: String, exclude: Dictionary =
 	return {"ok": true, "error": "", "sources": sources, "mapping": mapping}
 
 
+## Writes back every file apply_project changed, even after one fails, and
+## reports each one it could not write.
 static func restore(backups: Dictionary) -> void:
 	for path in backups.keys():
 		var fh := FileAccess.open(str(path), FileAccess.WRITE)
 		if fh == null:
+			push_error("FortressGD: could not restore %s after the export; restore it from version control" % path)
 			continue
-		fh.store_string(str(backups[path]))
+		fh.store_buffer(backups[path])
 		fh.close()
 
 
