@@ -4,9 +4,11 @@
 # so FortressGD templates support the same features as the official ones:
 #   all platforms: AccessKit (screen readers), statically linked
 #   windows:       Direct3D 12, ANGLE (OpenGL on D3D11) and WinRT (OneCore TTS)
+#   macos:         ANGLE (OpenGL on Metal) and MoltenVK (Vulkan on Metal); the
+#                  macOS template is a prototype (#90)
 # Godot 4.7.2 ships an install script for each; they pin the versions for this
 # tag and install under bin/build_deps, where detect.py looks by default.
-# Usage, from the Godot source tree: sh build-deps.sh <linux|windows>
+# Usage, from the Godot source tree: sh build-deps.sh <linux|windows|macos>
 # Prints the extra SCons arguments on stdout; progress goes to stderr. A failed
 # install fails the build: a template silently missing a renderer is worse than
 # no template. This file is part of the patchset id.
@@ -20,5 +22,20 @@ if [ "$platform" = "windows" ]; then
     python3 misc/scripts/install_angle.py >&2
     python3 misc/scripts/install_winrt.py >&2
     flags="$flags d3d12=yes angle=yes winrt=yes"
+elif [ "$platform" = "macos" ]; then
+    python3 misc/scripts/install_angle.py >&2
+    # Godot's install_vulkan_sdk_macos.sh installs whatever LunarG SDK is newest
+    # into $HOME, unpinned. Only MoltenVK's static library is linked, so fetch a
+    # pinned MoltenVK release and check its hash instead.
+    mvk_url="https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar"
+    mvk_sha256="f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e"
+    mvk_dir="$(pwd)/bin/build_deps/moltenvk"
+    mkdir -p "$mvk_dir"
+    curl -sSfL --retry 5 --retry-all-errors -o "$mvk_dir/MoltenVK-macos.tar" "$mvk_url" >&2
+    python3 -c 'import hashlib, sys; got = hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest(); sys.exit(0 if got == sys.argv[2] else "MoltenVK sha256 " + got + " is not the pinned " + sys.argv[2])' \
+        "$mvk_dir/MoltenVK-macos.tar" "$mvk_sha256" >&2
+    tar -C "$mvk_dir" -xf "$mvk_dir/MoltenVK-macos.tar"
+    rm -f "$mvk_dir/MoltenVK-macos.tar"
+    flags="$flags angle=yes vulkan=yes vulkan_sdk_path=$mvk_dir/MoltenVK/MoltenVK/static/MoltenVK.xcframework"
 fi
 printf '%s\n' "$flags"

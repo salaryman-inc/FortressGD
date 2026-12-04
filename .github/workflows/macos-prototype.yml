@@ -1,0 +1,367 @@
+name: macOS prototype
+
+# Prototype for #90: a FortressGD-patched Godot 4.7.2 macOS template, compiled on
+# a GitHub macOS runner with the real entrypoint (no build image: Apple's SDK
+# cannot be redistributed). Per arch it does what a macOS build image would:
+# compile the tree once against the placeholder, then relink projects in it. Then
+# it merges x86_64 and arm64 with lipo, packages macos.zip, and runs a protected
+# pack exported on Linux with the universal template.
+#
+# Runs on pushes to prototype branches and on demand. Not part of CI.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/macos-prototype-*"]
+
+permissions:
+  contents: read
+  # The pack job reuses the shared editor from the latest e2e run on main.
+  actions: read
+
+concurrency:
+  group: macos-prototype-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GODOT: "4.7.2"
+
+jobs:
+  # One sample project and one throwaway secret, as in e2e.yml's prepare job.
+  project:
+    name: Prepare the sample project
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[fast]"
+      - name: Create the sample project and its secret
+        run: |
+          set -euo pipefail
+          cp -r testdata/sample_project "$PROJ"
+          cp testdata/e2e/export_presets.cfg "$PROJ/"
+          cd "$PROJ"
+          fortressgd init
+          sed -i "s/^godot = .*/godot = \"$GODOT\"/" .fortressgd.toml
+          fortressgd secret generate
+          tar -C "$(dirname "$PROJ")" -cf "$RUNNER_TEMP/project.tar" proj
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: project
+          path: ${{ runner.temp }}/project.tar
+          if-no-files-found: error
+          retention-days: 3
+
+  # The protected pack, exported on Linux with the released CLI: v0.3.0's lock pins
+  # a Linux build image for these patches, so the Linux template is a quick relink.
+  # (This branch changes entrypoint.sh, so its own CLI would compile an image.)
+  pack:
+    name: Export the protected pack on Linux
+    needs: project
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install "fortressgd[fast] @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.3.0/fortressgd-0.3.0-py3-none-any.whl"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: project
+          path: ${{ runner.temp }}/project-artifact
+      - run: tar -C "$(dirname "$PROJ")" -xf "$RUNNER_TEMP/project-artifact/project.tar"
+
+      - name: Find the latest successful e2e run on main
+        id: e2e
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id="$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/e2e.yml/runs?branch=main&status=success&per_page=1" --jq '.workflow_runs[0].id // empty')"
+          echo "run-id=$id" >> "$GITHUB_OUTPUT"
+      - name: Download its shared editor
+        if: steps.e2e.outputs.run-id != ''
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dialect-${{ env.GODOT }}-editor
+          run-id: ${{ steps.e2e.outputs.run-id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/editor-artifact
+      - name: Unpack the shared editor, or build it
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.cache/fortressgd"
+          if [ -f "$RUNNER_TEMP/editor-artifact/built-editor.tar" ]; then
+            tar -C "$HOME/.cache/fortressgd" -xf "$RUNNER_TEMP/editor-artifact/built-editor.tar"
+          else
+            fortressgd templates build --editor --godot "$GODOT"
+          fi
+      - name: Build the Linux template (pinned build image)
+        working-directory: ${{ env.PROJ }}
+        run: fortressgd templates build --godot "$GODOT" --platform linux
+
+      - name: Get the official Godot editor
+        id: godot
+        uses: ./.github/actions/godot-editor
+        with:
+          version: ${{ env.GODOT }}
+      - name: Export and verify
+        working-directory: ${{ env.PROJ }}
+        env:
+          FORTRESSGD_GODOT: ${{ steps.godot.outputs.path }}
+        run: |
+          set -euo pipefail
+          "$FORTRESSGD_GODOT" --headless --path . --import
+          fortressgd export --preset Linux
+          fortressgd verify build/linux/game.pck
+          mkdir -p "$RUNNER_TEMP/pack" && cp build/linux/game.pck "$RUNNER_TEMP/pack/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pack
+          path: ${{ runner.temp }}/pack/
+          if-no-files-found: error
+          retention-days: 3
+
+  template:
+    name: macOS template (${{ matrix.arch }})
+    needs: project
+    runs-on: macos-26
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x86_64]
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[fast]" "scons==4.10.1"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: project
+          path: ${{ runner.temp }}/project-artifact
+      - run: tar -C "$(dirname "$PROJ")" -xf "$RUNNER_TEMP/project-artifact/project.tar"
+
+      - name: Toolchain
+        run: |
+          {
+            echo "### ${{ matrix.arch }} toolchain"
+            echo '```'
+            sw_vers
+            xcodebuild -version
+            echo "SDK $(xcrun --sdk macosx --show-sdk-version)"
+            clang --version | head -n 1
+            echo "cpus $(sysctl -n hw.ncpu), memory $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Project A is the sample project; project B gets a throwaway secret of its
+      # own. Neither secret is printed or written outside $RUNNER_TEMP.
+      - name: Generate fortressgd_gen.cpp for two projects
+        run: |
+          set -euo pipefail
+          python - "$PROJ" "$RUNNER_TEMP/src" <<'PY'
+          import os, sys
+          from pathlib import Path
+          from fortressgd.core.config import key_epoch
+          from fortressgd.core.export import load_project_config
+          from fortressgd.core.kdf import secret_hash
+          from fortressgd.core.secret import load_secret_hex, secret_bytes_from_hex
+          from fortressgd.core.version import concrete_godot_tag
+          from fortressgd.generator.codeseed import CODEGEN_VERSION
+          from fortressgd.generator.dialect import dialect_material
+          from fortressgd.generator.generate import render_gen_cpp
+
+          root, out = Path(sys.argv[1]), Path(sys.argv[2])
+          cfg = load_project_config(root)
+          tag = concrete_godot_tag(str(cfg["godot"]))
+          epoch = key_epoch(cfg)
+          sign = bool((cfg.get("production") or {}).get("sign_packs", False))
+          lines = [
+              "FGD_GODOT=" + tag,
+              "GODOT_VERSION=" + tag + "-stable",
+              "FGD_KEY_EPOCH=" + str(epoch),
+              "FGD_GENERATOR=" + str(CODEGEN_VERSION),
+              "FGD_REQUIRE_SIGNATURE=" + ("1" if sign else "0"),
+          ]
+          for label, secret in (
+              ("A", secret_bytes_from_hex(load_secret_hex(cwd=root))),
+              ("B", os.urandom(32)),
+          ):
+              d = out / label
+              d.mkdir(parents=True, exist_ok=True)
+              (d / "fortressgd_gen.cpp").write_text(render_gen_cpp(secret, tag, key_epoch=epoch), encoding="utf-8")
+              _salt, _masks, _shards, did = dialect_material(secret, tag, key_epoch=epoch)
+              lines.append("SECRET_HASH_{0}={1}".format(label, secret_hash(secret)))
+              lines.append("DIALECT_ID_{0}={1}".format(label, did))
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write("\n".join(lines) + "\n")
+          PY
+          {
+            echo "FGD_PLATFORM=macos"
+            echo "FGD_ARCH=${{ matrix.arch }}"
+            echo "PATCHES_DIR=$GITHUB_WORKSPACE/fortressgd/patches/$GODOT"
+            echo "FORTRESSGD_COMMON=$GITHUB_WORKSPACE/fortressgd/patches/common"
+            echo "GODOT_SRC=$RUNNER_TEMP/godot"
+          } >> "$GITHUB_ENV"
+
+      - name: Prebuild (clone, patch, compile against the placeholder)
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          FGD_MODE=prebuild sh fortressgd/docker/entrypoint.sh
+          secs=$(( $(date +%s) - start ))
+          echo "${{ matrix.arch }}: prebuild (full compile) took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh "$GODOT_SRC" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Relink project A
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          FGD_MODE=relink FORTRESSGD_GEN_CPP="$RUNNER_TEMP/src/A/fortressgd_gen.cpp" \
+            FGD_SECRET_HASH="$SECRET_HASH_A" FGD_DIALECT_ID="$DIALECT_ID_A" OUT_DIR="$RUNNER_TEMP/out-A1" \
+            sh fortressgd/docker/entrypoint.sh
+          secs=$(( $(date +%s) - start ))
+          echo "${{ matrix.arch }}: relink of project A took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Relink project B (warm)
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          FGD_MODE=relink FORTRESSGD_GEN_CPP="$RUNNER_TEMP/src/B/fortressgd_gen.cpp" \
+            FGD_SECRET_HASH="$SECRET_HASH_B" FGD_DIALECT_ID="$DIALECT_ID_B" OUT_DIR="$RUNNER_TEMP/out-B" \
+            sh fortressgd/docker/entrypoint.sh
+          secs=$(( $(date +%s) - start ))
+          echo "${{ matrix.arch }}: warm relink of project B took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The tree is the runner's, not a fresh image, so project A is relinked after
+      # B: the entrypoint refuses a relink that does not recompile the project file.
+      - name: Relink project A again; the template must not change
+        run: |
+          set -euo pipefail
+          FGD_MODE=relink FORTRESSGD_GEN_CPP="$RUNNER_TEMP/src/A/fortressgd_gen.cpp" \
+            FGD_SECRET_HASH="$SECRET_HASH_A" FGD_DIALECT_ID="$DIALECT_ID_A" OUT_DIR="$RUNNER_TEMP/out-A2" \
+            sh fortressgd/docker/entrypoint.sh
+          name="$(cd "$RUNNER_TEMP/out-A1" && ls godot-* | grep -v '\.manifest\.json$')"
+          if cmp "$RUNNER_TEMP/out-A1/$name" "$RUNNER_TEMP/out-A2/$name"; then
+            echo "${{ matrix.arch }}: two relinks of project A are byte-identical" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "${{ matrix.arch }}: two relinks of project A DIFFER" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Inspect the template
+        run: |
+          set -euo pipefail
+          name="$(cd "$RUNNER_TEMP/out-A1" && ls godot-* | grep -v '\.manifest\.json$')"
+          t="$RUNNER_TEMP/out-A1/$name"
+          {
+            echo "### ${{ matrix.arch }} template"
+            echo '```'
+            echo "$name"
+            ls -l "$t"
+            file "$t"
+            otool -L "$t"
+            codesign -dv "$t" 2>&1 || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "$t" "$RUNNER_TEMP/upload/godot_macos_release.${{ matrix.arch }}"
+          cp "$t.manifest.json" "$RUNNER_TEMP/upload/manifest.${{ matrix.arch }}.json"
+          # Godot's app bundle skeleton (Info.plist, icons), for macos.zip.
+          if [ "${{ matrix.arch }}" = "arm64" ]; then
+            cp -R "$GODOT_SRC/misc/dist/macos_template.app" "$RUNNER_TEMP/upload/"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: template-${{ matrix.arch }}
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    name: Universal template, macos.zip, run the protected pack
+    needs: [template, pack]
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: template-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/templates
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pack
+          path: ${{ runner.temp }}/pack
+
+      - name: lipo and package macos.zip
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/templates"
+          lipo -create godot_macos_release.x86_64 godot_macos_release.arm64 -output godot_macos_release.universal
+          chmod +x godot_macos_release.universal
+          # Each slice keeps its linker ad-hoc signature; sign the merged file as
+          # Godot's exporter would.
+          codesign --force -s - godot_macos_release.universal
+          mkdir -p macos_template.app/Contents/MacOS
+          cp godot_macos_release.universal macos_template.app/Contents/MacOS/
+          zip -q -9 -r -y macos.zip macos_template.app
+          {
+            echo "### Universal template"
+            echo '```'
+            lipo -info godot_macos_release.universal
+            ls -l godot_macos_release.* macos.zip
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/out" && cp macos.zip "$RUNNER_TEMP/out/"
+
+      - name: The protected pack runs on the universal template
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/templates/godot_macos_release.universal"
+          pck="$RUNNER_TEMP/pack/game.pck"
+          run() {
+            python3 - "$@" <<'PY'
+          import subprocess, sys
+          try:
+              p = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=120)
+              out = p.stdout + p.stderr
+          except subprocess.TimeoutExpired as e:
+              out = (e.stdout or b"").decode() + (e.stderr or b"").decode() + "\n[timed out]"
+          print(out)
+          sys.exit(0 if "FortressGD sample project" in out else 1)
+          PY
+          }
+          run "$bin" --headless --main-pack "$pck" --quit-after 30
+          echo "arm64 slice: the protected pack runs" | tee -a "$GITHUB_STEP_SUMMARY"
+          if arch -x86_64 /usr/bin/true 2>/dev/null; then
+            run arch -x86_64 "$bin" --headless --main-pack "$pck" --quit-after 30
+            echo "x86_64 slice (Rosetta): the protected pack runs" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "x86_64 slice: not run (no Rosetta on this runner)" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-zip
+          path: ${{ runner.temp }}/out/
+          if-no-files-found: error
+          retention-days: 3

@@ -313,7 +313,7 @@ lto_args() {
 # Run SCons for the target and set BIN. Output also goes to $SCONS_LOG.
 run_scons() {
     cd "$GODOT_SRC"
-    JOBS="$(nproc 2>/dev/null || echo 2)"
+    JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)"
     SCONS_LOG="$GODOT_SRC/.fortressgd-scons.log"
     # Do not set SCRIPT_AES256_ENCRYPTION_KEY — that would bake a KeyDot-extractable blob.
     if [ "$FGD_TARGET" = "editor" ]; then
@@ -341,6 +341,15 @@ run_scons() {
         # scons also builds godot.windows.template_release.<arch>.console.exe, a small
         # launcher that sorts first. The template is the engine binary next to it.
         BIN="$(ls -1 bin/godot.windows.template_release*.exe 2>/dev/null | grep -v '\.console\.exe$' | head -n 1 || true)"
+    elif [ "$FGD_PLATFORM" = "macos" ]; then
+        # Prototype (#90): runs natively on a macOS host with Xcode, not in a build
+        # image (Apple's SDK cannot be redistributed). One arch per run; lipo merges
+        # the x86_64 and arm64 templates afterwards, as Godot's own release does.
+        # shellcheck disable=SC2086
+        { scons platform=macos target=template_release production=yes debug_symbols=no arch="$FGD_ARCH" \
+            $LTO_ARGS $DEPS_FLAGS cppdefines="$FGD_DEFINES" -j"$JOBS" 2>&1 || echo "FGD_SCONS_FAILED"; } | tee "$SCONS_LOG"
+        ! grep -qx "FGD_SCONS_FAILED" "$SCONS_LOG" || err "scons macos template_release failed"
+        BIN="$(ls -1 bin/godot.macos.template_release.* 2>/dev/null | head -n 1 || true)"
     else
         err "unsupported platform $FGD_PLATFORM"
     fi
@@ -457,6 +466,9 @@ cp "$BIN" "$OUT_DIR/$NAME"
 # Strip the copy, so the tree's link output stays as SCons recorded it.
 if command -v strip >/dev/null 2>&1 && [ "$FGD_PLATFORM" = "linux" ]; then
     strip --strip-unneeded "$OUT_DIR/$NAME" || true
+elif [ "$FGD_PLATFORM" = "macos" ]; then
+    # Apple's strip, as Godot's release does before lipo.
+    strip "$OUT_DIR/$NAME" || err "strip failed for $OUT_DIR/$NAME"
 fi
 write_manifest
 echo "ok: $NAME"

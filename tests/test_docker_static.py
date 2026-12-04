@@ -134,7 +134,7 @@ class DockerStaticTests(unittest.TestCase):
         code = "\n".join(line for line in entry.splitlines() if not line.lstrip().startswith("#"))
         self.assertNotIn("CCFLAGS=", code)
         self.assertNotIn("ccflags=", code)
-        self.assertEqual(code.count('cppdefines="$FGD_DEFINES"'), 3)  # linux, windows and the editor
+        self.assertEqual(code.count('cppdefines="$FGD_DEFINES"'), 4)  # linux, windows, macos and the editor
         for define in ("FORTRESSGD_OPCODE_MAP", "FORTRESSGD_NAMELESS", "FORTRESSGD_SIGN_PACKS"):
             self.assertIn(define, code)
         self.assertIn('FGD_DEFINES="$FGD_DEFINES FORTRESSGD_DIALECT"', code)
