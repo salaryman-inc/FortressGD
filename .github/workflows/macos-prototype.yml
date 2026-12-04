@@ -338,8 +338,13 @@ jobs:
       - name: The protected pack runs on the universal template
         run: |
           set -euo pipefail
-          bin="$RUNNER_TEMP/templates/godot_macos_release.universal"
-          pck="$RUNNER_TEMP/pack/game.pck"
+          # A production template has no path overrides (--main-pack is refused), so
+          # lay it out as a shipped game: the pack next to the binary, same name.
+          game="$RUNNER_TEMP/game"
+          mkdir -p "$game"
+          cp "$RUNNER_TEMP/templates/godot_macos_release.universal" "$game/game"
+          cp "$RUNNER_TEMP/pack/game.pck" "$game/game.pck"
+          bin="$game/game"
           run() {
             python3 - "$@" <<'PY'
           import subprocess, sys
@@ -352,10 +357,10 @@ jobs:
           sys.exit(0 if "FortressGD sample project" in out else 1)
           PY
           }
-          run "$bin" --headless --main-pack "$pck" --quit-after 30
+          run "$bin" --headless --quit-after 30
           echo "arm64 slice: the protected pack runs" | tee -a "$GITHUB_STEP_SUMMARY"
           if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            run arch -x86_64 "$bin" --headless --main-pack "$pck" --quit-after 30
+            run arch -x86_64 "$bin" --headless --quit-after 30
             echo "x86_64 slice (Rosetta): the protected pack runs" | tee -a "$GITHUB_STEP_SUMMARY"
           else
             echo "x86_64 slice: not run (no Rosetta on this runner)" | tee -a "$GITHUB_STEP_SUMMARY"
