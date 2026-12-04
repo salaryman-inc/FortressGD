@@ -128,7 +128,7 @@ Protected platforms in v1: **Windows** and **Linux** (x86_64). Other Godot expor
 Install the wheel attached to a [release](https://github.com/salaryman-inc/FortressGD/releases). The editor plugin, the engine patches, the Docker build files and the digests of the release's build images ship inside it, so you do not need a checkout:
 
 ```bash
-pip install "fortressgd @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.2.0/fortressgd-0.2.0-py3-none-any.whl"
+pip install "fortressgd @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.3.0/fortressgd-0.3.0-py3-none-any.whl"
 cd /path/to/your/godot/project
 fortressgd --version
 ```
@@ -146,7 +146,7 @@ python3 /path/to/FortressGD/bin/fortressgd --help
 FortressGD has no required dependencies. For large projects, install the optional `fast` extra: it adds the `cryptography` package so pack encryption and decryption (in `verify`, `export` signing, and the nameless-bytecode check) run through OpenSSL, roughly 700× faster than the built-in pure-Python AES. Both produce identical bytes.
 
 ```bash
-pip install "fortressgd[fast] @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.2.0/fortressgd-0.2.0-py3-none-any.whl"
+pip install "fortressgd[fast] @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.3.0/fortressgd-0.3.0-py3-none-any.whl"
 ```
 
 ---
@@ -487,9 +487,9 @@ Build templates once per `(godot version, patchset, secret hash, platform)` and 
 - uses: actions/setup-python@v5
   with:
     python-version: "3.12"
-- run: pip install "fortressgd @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.2.0/fortressgd-0.2.0-py3-none-any.whl"
+- run: pip install "fortressgd @ https://github.com/salaryman-inc/FortressGD/releases/download/v0.3.0/fortressgd-0.3.0-py3-none-any.whl"
 
-- uses: salaryman-inc/FortressGD/actions/build-templates@v0.2.0
+- uses: salaryman-inc/FortressGD/actions/build-templates@v0.3.0
   with:
     godot_version: "4.6.2"
     platforms: "linux,windows"

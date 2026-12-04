@@ -735,7 +735,7 @@ The security switches stay compile-time flags, not generated values: `-sig` (`FG
 
 ### 18.4 Build images and templates
 
-Release CI publishes `ghcr.io/salaryman-inc/fortressgd-build:<fgd-version>-godot<tag>-<platform>`, for example `0.2.0-godot4.7.2-linux` (an arch other than x86_64 would add `-<arch>`). Each image holds:
+Release CI publishes `ghcr.io/salaryman-inc/fortressgd-build:<fgd-version>-godot<tag>-<platform>`, for example `0.3.0-godot4.7.2-linux` (an arch other than x86_64 would add `-<arch>`). Each image holds:
 
 - the Godot source at the tag, with the patch series applied,
 - a complete build tree compiled once with placeholder generated files: every Godot object file, plus the scons cache or build directory needed to relink,
