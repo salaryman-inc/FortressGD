@@ -1,15 +1,27 @@
 diff --git a/modules/gdscript/gdscript_tokenizer_buffer.cpp b/modules/gdscript/gdscript_tokenizer_buffer.cpp
 --- a/modules/gdscript/gdscript_tokenizer_buffer.cpp
 +++ b/modules/gdscript/gdscript_tokenizer_buffer.cpp
-@@ -216,7 +216,36 @@
- 		b += 4;
- 		total_len -= 8;
- 		token_columns[token_index] = column;
-+	}
+@@ -33,6 +33,12 @@
+ #include "core/io/compression.h"
+ #include "core/io/marshalls.h"
+ 
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++// The shared export editor's fixed header: fortressgd_nameless_export() reads
++// FORTRESSGD_NAMELESS, which `fortressgd export` sets for one export.
++#include "core/dialect.gen.h"
++#endif
 +
+ int GDScriptTokenizerBuffer::_token_to_binary(const Token &p_token, Vector<uint8_t> &r_buffer, int p_start, HashMap<StringName, uint32_t> &r_identifiers_map, HashMap<Variant, uint32_t> &r_constants_map) {
+ 	int pos = p_start;
+ 
+@@ -218,6 +224,50 @@ Error GDScriptTokenizerBuffer::set_code_buffer(const Vector<uint8_t> &p_buffer)
+ 		token_columns[token_index] = column;
+ 	}
+ 
 +#ifdef FORTRESSGD_NAMELESS
 +	// FGDN runtime names must be loaded before _binary_to_token (IDENTIFIER lookup).
-+	if (identifier_count == 0 && total_len >= 8 && b[0] == 'F' && b[1] == 'G' && b[2] == 'D' && b[3] == 'N') {
++	// The stock identifier and line tables are empty in nameless bytecode.
++	if (identifier_count == 0 && token_line_count == 0 && total_len >= 8 && b[0] == 'F' && b[1] == 'G' && b[2] == 'D' && b[3] == 'N') {
 +		uint32_t n = decode_uint32(b + 4);
 +		b += 8;
 +		total_len -= 8;
@@ -33,19 +45,36 @@ diff --git a/modules/gdscript/gdscript_tokenizer_buffer.cpp b/modules/gdscript/g
 +			total_len -= len * 4;
 +			identifiers.write[i] = s;
 +		}
- 	}
++		// The line and column of each token that starts a line. scan() rebuilds
++		// NEWLINE, INDENT and DEDENT from them: the token stream has none.
++		ERR_FAIL_COND_V(total_len < 4, ERR_INVALID_DATA);
++		uint32_t line_count = decode_uint32(b);
++		b += 4;
++		total_len -= 4;
++		for (uint32_t i = 0; i < line_count; i++) {
++			ERR_FAIL_COND_V(total_len < 12, ERR_INVALID_DATA);
++			uint32_t token_index = decode_uint32(b);
++			token_lines[token_index] = decode_uint32(b + 4);
++			token_columns[token_index] = decode_uint32(b + 8);
++			b += 12;
++			total_len -= 12;
++		}
++	}
 +#endif
- 
++
  	tokens.resize(token_count);
  	for (uint32_t i = 0; i < token_count; i++) {
-@@ -291,15 +320,24 @@
+ 		int token_len = 5;
+@@ -291,15 +341,28 @@ Vector<uint8_t> GDScriptTokenizerBuffer::parse_code_string(const String &p_code,
  
  	Vector<uint8_t> contents;
  	contents.resize(16);
-+#ifdef FORTRESSGD_NAMELESS
-+	encode_uint32(0, &contents.write[0]); // omit debug identifier table
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++	// Nameless bytecode only for an export that asked for it; otherwise stock.
++	const bool fgd_nameless = fortressgd_nameless_export();
++	encode_uint32(fgd_nameless ? 0u : identifier_map.size(), &contents.write[0]); // debug identifier table
 +	encode_uint32(constant_map.size(), &contents.write[4]);
-+	encode_uint32(0, &contents.write[8]); // omit token line table
++	encode_uint32(fgd_nameless ? 0u : token_lines.size(), &contents.write[8]); // token line table
 +#else
  	encode_uint32(identifier_map.size(), &contents.write[0]);
  	encode_uint32(constant_map.size(), &contents.write[4]);
@@ -57,37 +86,38 @@ diff --git a/modules/gdscript/gdscript_tokenizer_buffer.cpp b/modules/gdscript/g
  
  	// Save identifiers.
  	for (const StringName &id : rev_identifier_map) {
-+#ifdef FORTRESSGD_NAMELESS
-+		(void)id;
-+#else
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++		if (fgd_nameless) {
++			break;
++		}
++#endif
  		String s = id.operator String();
  		int len = s.length();
  
-@@ -318,6 +356,7 @@
- 
- 			buf_pos += 4;
- 		}
-+#endif
- 	}
- 
- 	// Save constants.
-@@ -332,6 +371,7 @@
+@@ -332,6 +395,9 @@ Vector<uint8_t> GDScriptTokenizerBuffer::parse_code_string(const String &p_code,
  	}
  
  	// Save lines and columns.
-+#ifndef FORTRESSGD_NAMELESS
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++	if (!fgd_nameless) {
++#endif
  	contents.resize(buf_pos + token_lines.size() * 16);
  	for (const KeyValue<uint32_t, uint32_t> &e : token_lines) {
  		encode_uint32(e.key, &contents.write[buf_pos]);
-@@ -345,8 +385,36 @@
+@@ -345,8 +411,50 @@ Vector<uint8_t> GDScriptTokenizerBuffer::parse_code_string(const String &p_code,
  		encode_uint32(e.value, &contents.write[buf_pos]);
  		buf_pos += 4;
  	}
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++	}
 +#endif
  
  	// Store tokens.
-+#ifdef FORTRESSGD_NAMELESS
-+	{
++#ifdef FORTRESSGD_NAMELESS_EXPORT
++	if (fgd_nameless) {
++		// What the engine needs from the two tables: the names, then each line
++		// start's token index, line and column. After the (empty) stock tables and
++		// before the tokens, where the FORTRESSGD_NAMELESS load side reads them.
 +		int tpos = contents.size();
 +		contents.resize(tpos + 8);
 +		contents.write[tpos + 0] = 'F';
@@ -110,6 +140,15 @@ diff --git a/modules/gdscript/gdscript_tokenizer_buffer.cpp b/modules/gdscript/g
 +				}
 +				fgd_pos += 4;
 +			}
++		}
++		contents.resize(fgd_pos + 4 + token_lines.size() * 12);
++		encode_uint32(token_lines.size(), &contents.write[fgd_pos]);
++		fgd_pos += 4;
++		for (const KeyValue<uint32_t, uint32_t> &e : token_lines) {
++			encode_uint32(e.key, &contents.write[fgd_pos]);
++			encode_uint32(e.value, &contents.write[fgd_pos + 4]);
++			encode_uint32(token_columns[e.key], &contents.write[fgd_pos + 8]);
++			fgd_pos += 12;
 +		}
 +	}
 +#endif

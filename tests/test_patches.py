@@ -46,6 +46,26 @@ def _added_code_lines(patch: Path) -> list[tuple[int, str]]:
     return out
 
 
+def _lines_under(source: str, define: str) -> str:
+    """The lines inside `#ifdef <define>` blocks (their #else branches excluded)."""
+    out: list[str] = []
+    stack: list[bool] = []
+    for line in source.splitlines():
+        stripped = line.strip()
+        if stripped.startswith(("#ifdef ", "#ifndef ", "#if ")):
+            stack.append(stripped == "#ifdef " + define)
+            continue
+        if stripped.startswith("#else") and stack:
+            stack[-1] = False
+            continue
+        if stripped.startswith("#endif") and stack:
+            stack.pop()
+            continue
+        if stack and stack[-1]:
+            out.append(line)
+    return "\n".join(out)
+
+
 def _stringified_macro_args(code: str) -> list[str]:
     """The source text of every argument an error macro on this line stringifies."""
     import re
@@ -198,6 +218,29 @@ class PatchTests(unittest.TestCase):
                 append_tokens = tok.find("contents.append_array(token_buffer);")
                 self.assertGreaterEqual(write_fgdn, 0, msg=tag)
                 self.assertLess(write_fgdn, append_tokens, msg=tag)
+                # #73: templates (FORTRESSGD_NAMELESS) get the load side only. The
+                # save side is the shared editor's (FORTRESSGD_NAMELESS_EXPORT), and
+                # runs only when the export sets FORTRESSGD_NAMELESS.
+                load = _lines_under(tok, "FORTRESSGD_NAMELESS")
+                save = _lines_under(tok, "FORTRESSGD_NAMELESS_EXPORT")
+                self.assertIn("FGDN", load, msg=tag)
+                # The binary tokenizer rebuilds indentation from the line and column
+                # table, so nameless bytecode moves it into FGDN rather than dropping
+                # it: the load side reads it back, the save side writes it.
+                self.assertIn("token_columns[token_index] = decode_uint32(b + 8);", load, msg=tag)
+                self.assertIn("encode_uint32(token_columns[e.key], &contents.write[fgd_pos + 8]);", save, msg=tag)
+                self.assertNotIn("contents.write", load, msg=tag)
+                self.assertNotIn("encode_uint32", load, msg=tag)
+                self.assertIn("contents.write[tpos + 0] = 'F';", save, msg=tag)
+                self.assertIn('#include "core/dialect.gen.h"', save, msg=tag)
+                self.assertEqual(tok.count("dialect.gen.h"), save.count("dialect.gen.h"), msg=tag)
+                self.assertIn("const bool fgd_nameless = fortressgd_nameless_export();", save, msg=tag)
+                self.assertIn("if (fgd_nameless) {", save, msg=tag)
+                self.assertIn("if (!fgd_nameless) {", save, msg=tag)
+                # Without the define the save side is stock: the three header
+                # counts are written from the stock tables in the #else branch.
+                self.assertIn("encode_uint32(identifier_map.size(), &contents.write[0]);", tok, msg=tag)
+                self.assertIn("encode_uint32(token_lines.size(), &contents.write[8]);", tok, msg=tag)
                 self.assertIn("FGD_OPCODE_MAP", codegen)
                 self.assertIn("FGD_OPCODE_UNMAP", vm)
                 self.assertIn("FORTRESSGD_SIGN_PACKS", patched)

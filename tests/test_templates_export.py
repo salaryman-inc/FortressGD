@@ -54,6 +54,7 @@ def _write_godot_stub_bin(directory: Path, log_path: Path) -> Path:
         "    'GODOT_SCRIPT_ENCRYPTION_KEY': os.environ.get('GODOT_SCRIPT_ENCRYPTION_KEY'),\n"
         "    'FORTRESSGD_SECRET': os.environ.get('FORTRESSGD_SECRET'),\n"
         "    'FORTRESSGD_PACK_PARAMS': os.environ.get('FORTRESSGD_PACK_PARAMS'),\n"
+        "    'FORTRESSGD_NAMELESS': os.environ.get('FORTRESSGD_NAMELESS'),\n"
         "    'XDG_CACHE_HOME': os.environ.get('XDG_CACHE_HOME'),\n"
         "    'presets': (Path(sys.argv[sys.argv.index('--path') + 1]) / 'export_presets.cfg')"
         ".read_text(encoding='utf-8') if '--path' in sys.argv else None,\n"
@@ -325,6 +326,106 @@ class TemplatesExportCliTests(unittest.TestCase):
             # Each stub logs to its own file: only the FORTRESSGD_EDITOR one ran.
             self.assertTrue(editor_log.is_file())
             self.assertFalse((root / "godot-env.json").exists())
+
+    def _set_nameless(self, root: Path, enabled: bool) -> None:
+        toml = root / ".fortressgd.toml"
+        text = toml.read_text(encoding="utf-8")
+        text = text.replace(
+            "nameless_bytecode = {0}".format("false" if enabled else "true"),
+            "nameless_bytecode = {0}".format("true" if enabled else "false"),
+        )
+        self.assertIn("nameless_bytecode = {0}".format("true" if enabled else "false"), text)
+        toml.write_text(text, encoding="utf-8")
+
+    def _packed_gdc(self, root: Path, dialect: bool) -> bytes:
+        """The decrypted main.gdc of the pack the last export wrote."""
+        from fortressgd.core.pack_dialect import decrypt_fae_blob, read_dialect_listing
+        from fortressgd.core.verify import read_stock_listing
+
+        secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
+        data = (root / "build" / ("game.pck" if dialect else "game.x86_64")).read_bytes()
+        magic, perm, key = dialect_params_for_secret(secret, "4.6.2")
+        if dialect:
+            listing = read_dialect_listing(data, magic=magic, perm=perm, aes_key=key)
+        else:
+            listing = read_stock_listing(data, secret=secret, godot_tag="4.6.2", source="pack")
+        item = next(i for i in listing.files if i.path.endswith("main.gdc"))
+        return decrypt_fae_blob(listing.blob(data, item), key)
+
+    def test_nameless_export_asks_the_shared_editor_for_nameless_bytecode(self) -> None:
+        # #73: the shared editor writes nameless bytecode only when the export sets
+        # FORTRESSGD_NAMELESS=1, for dialect = false (stock packs, --export-release)
+        # as well as dialect = true.
+        from fortressgd.core.gdc import has_debug_name_tables
+
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_nameless(root, True)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", XDG_CACHE_HOME="/users/own/cache")
+                # verify_on_export is on: the pack passed the nameless_bytecode check.
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                data = json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+                self.assertEqual(data["FORTRESSGD_NAMELESS"], "1")
+                self.assertIn("--export-pack" if dialect else "--export-release", data["argv"])
+                if not dialect:
+                    self.assertIsNone(data["FORTRESSGD_PACK_PARAMS"])
+                # It is the shared editor, so it gets its own Godot cache.
+                self.assertNotEqual(data["XDG_CACHE_HOME"], "/users/own/cache")
+                self.assertIn("editor-cache", data["XDG_CACHE_HOME"])
+                self.assertFalse(has_debug_name_tables(self._packed_gdc(root, dialect)))
+
+    def test_export_without_nameless_never_passes_the_variable(self) -> None:
+        # Only a project that opted in gets nameless bytecode, even when the
+        # caller's environment has the variable.
+        from fortressgd.core.gdc import has_debug_name_tables
+
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_nameless(root, False)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", FORTRESSGD_NAMELESS="1")
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                data = json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+                self.assertIsNone(data["FORTRESSGD_NAMELESS"])
+                self.assertTrue(has_debug_name_tables(self._packed_gdc(root, dialect)))
+
+    def test_nameless_export_fails_when_the_editor_ignores_the_variable(self) -> None:
+        # An official editor, or a shared editor built before #73, writes the stock
+        # tables. Export fails even with verify_on_export off.
+        cases = ((False, "FGD_STUB_IGNORE_PARAMS"), (False, "FGD_STUB_IGNORE_NAMELESS"), (True, "FGD_STUB_IGNORE_NAMELESS"))
+        for dialect, switch in cases:
+            with self.subTest(dialect=dialect, editor=switch), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_nameless(root, True)
+                self._set_verify_on_export(root, False)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", **{switch: "1"})
+                self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                self.assertIn("main.gdc with stock identifier and line tables", proc.stderr)
+                self.assertIn("FORTRESSGD_NAMELESS", proc.stderr)
+                self.assertIn("fortressgd templates build --editor --godot 4.6.2", proc.stderr)
+
+    def test_nameless_export_without_an_editor_names_the_build_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            self._set_dialect(root, False)
+            self._set_nameless(root, True)
+            secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
+            cache = templates_cache_dir(root / "cache")
+            cache.mkdir(parents=True, exist_ok=True)
+            name = template_filename("4.6.2", "linux", "x86_64", patchset_for_tag("4.6.2"), secret_hash(secret))
+            (cache / name).write_bytes(b"stub-template")
+            env = base_env()
+            env["PATH"] = str(root / "empty-bin")
+            for key in ("FORTRESSGD_GODOT", "GODOT", "GODOT_BIN", "FORTRESSGD_EDITOR"):
+                env.pop(key, None)
+            proc = run_fortressgd("export", "--preset", "Linux", cwd=root, env=env)
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            self.assertIn("nameless_bytecode = true needs one", proc.stderr)
+            self.assertIn("fortressgd templates build --editor --godot 4.6.2", proc.stderr)
 
     def _export_with_stub(self, root: Path, *, require_signature: bool = False, **stub_env: str):
         """Cache a stub template, then run `fortressgd export` with a stub godot."""

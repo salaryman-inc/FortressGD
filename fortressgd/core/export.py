@@ -12,6 +12,7 @@ from typing import Any
 
 from fortressgd.core.config import key_epoch, load_path
 from fortressgd.core.errors import NEXT_DOCTOR, NEXT_EXPORT, NEXT_INIT, UserError
+from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.ini import upsert_ini_key  # noqa: F401  (also re-exported for callers)
 from fortressgd.core.kdf import aes_key_hex, secret_hash
 from fortressgd.core.mangle import (
@@ -85,8 +86,10 @@ def find_dialect_editor(
     *,
     environ: dict[str, str] | None = None,
     cache_dir: str | Path | None = None,
+    needed_for: str = "dialect = true",
 ) -> str:
-    """The editor that writes dialect packs (DESIGN.md §18.5), in this order:
+    """The shared export editor, which writes dialect packs and nameless bytecode
+    (DESIGN.md §18.5), in this order:
 
     1. FORTRESSGD_EDITOR, an explicit path;
     2. the cached shared editor from `fortressgd templates build --editor`, on Linux,
@@ -94,8 +97,10 @@ def find_dialect_editor(
     3. the usual Godot lookup (FORTRESSGD_GODOT, GODOT, PATH), for a patched editor
        built by hand.
 
-    `export_preset` checks afterwards that the pack really is in the dialect, so an
-    official editor found in step 3 fails the export instead of shipping a stock pack.
+    `export_preset` checks afterwards that the pack really is in the dialect, and
+    that its bytecode is nameless when nameless_bytecode is on, so an official
+    editor found in step 3 fails the export instead of shipping a stock pack or
+    stock bytecode. `needed_for` names the setting in the error when none is found.
     """
     env = os.environ if environ is None else environ
     explicit = env.get("FORTRESSGD_EDITOR")
@@ -109,7 +114,7 @@ def find_dialect_editor(
         return find_godot_bin(env)
     except UserError:
         raise UserError(
-            "no FortressGD export editor for Godot {0}; dialect = true needs one".format(godot_tag),
+            "no FortressGD export editor for Godot {0}; {1} needs one".format(godot_tag, needed_for),
             editor_build_command(godot_tag),
         ) from None
 
@@ -128,6 +133,41 @@ def _require_dialect_pack(artifact: Path, magic: int, binary: str, godot_tag: st
         "FortressGD export editor, which reads FORTRESSGD_PACK_PARAMS".format(Path(binary).name),
         editor_build_command(godot_tag),
     )
+
+
+def _require_nameless_bytecode(
+    pack_file: Path,
+    *,
+    use_dialect: bool,
+    secret: bytes,
+    godot_tag: str,
+    key_epoch: int,
+    binary: str,
+) -> None:
+    """Fail when the editor wrote .gdc with the stock identifier and line tables
+    although nameless_bytecode is on: it was not the FortressGD export editor, or
+    one built before #73, which ignores FORTRESSGD_NAMELESS. Runs whatever
+    verify_on_export says, like the dialect check."""
+    from fortressgd.core.pack_dialect import dialect_params_for_secret, read_dialect_listing
+    from fortressgd.core.verify import named_gdc_paths, read_stock_listing
+
+    data = pack_file.read_bytes()
+    magic, perm, aes_key = dialect_params_for_secret(secret, godot_tag, key_epoch=key_epoch)
+    if use_dialect:
+        listing = read_dialect_listing(data, magic=magic, perm=perm, aes_key=aes_key, source=str(pack_file))
+    else:
+        listing = read_stock_listing(
+            data, secret=secret, godot_tag=godot_tag, source=str(pack_file), key_epoch=key_epoch
+        )
+    named = named_gdc_paths(data, listing, aes_key)
+    if named:
+        raise UserError(
+            "{0} wrote {1} with stock identifier and line tables; nameless_bytecode = true "
+            "needs the FortressGD export editor, which reads {2}".format(
+                Path(binary).name, ", ".join(named), NAMELESS_ENV
+            ),
+            editor_build_command(godot_tag),
+        )
 
 
 def parse_export_presets(text: str) -> list[dict[str, Any]]:
@@ -234,6 +274,11 @@ def _production_dialect(cfg: dict[str, Any]) -> bool:
 def _production_mangle(cfg: dict[str, Any]) -> bool:
     production = cfg.get("production") or {}
     return bool(production.get("mangle_scripts", False))
+
+
+def _production_nameless(cfg: dict[str, Any]) -> bool:
+    production = cfg.get("production") or {}
+    return bool(production.get("nameless_bytecode", False))
 
 
 def _production_minify_shaders(cfg: dict[str, Any]) -> bool:
@@ -392,6 +437,8 @@ def export_preset(
     """
     dialect=false: official Godot --export-release with GODOT_SCRIPT_ENCRYPTION_KEY = FGD-KDF-1.
     dialect=true: FortressGD-patched headless editor --export-pack (DESIGN.md §8.3).
+    nameless_bytecode=true: the FortressGD editor in both cases, with FORTRESSGD_NAMELESS=1
+    (DESIGN.md §8.4); dialect=false keeps --export-release and stock packs.
 
     Does not persist aes_key or the raw secret. Restores export_presets.cfg.
     Does not reimplement the Godot packer in Python.
@@ -490,10 +537,20 @@ def export_preset(
     cred_existed = cred_path.is_file()
     cred_backup = cred_path.read_bytes() if cred_existed else None
 
+    # Only the shared FortressGD editor writes dialect packs or nameless bytecode
+    # (#73). With dialect = false it reads and writes stock packs, so nameless
+    # bytecode does not need the dialect.
+    nameless_on = _production_nameless(cfg)
+    shared_editor = use_dialect or nameless_on
     if godot_bin:
         binary = godot_bin
-    elif use_dialect:
-        binary = find_dialect_editor(godot_ver, environ=env, cache_dir=cache)
+    elif shared_editor:
+        binary = find_dialect_editor(
+            godot_ver,
+            environ=env,
+            cache_dir=cache,
+            needed_for="dialect = true" if use_dialect else "nameless_bytecode = true",
+        )
     else:
         binary = find_godot_bin(env)
     export_path = preset.get("export_path") or ""
@@ -514,12 +571,18 @@ def export_preset(
     child_env["GODOT_SCRIPT_ENCRYPTION_KEY"] = derived_hex
     child_env.pop("FORTRESSGD_SECRET", None)
     child_env.pop(PACK_PARAMS_ENV, None)
+    # Never inherited from the caller's environment: only a project that opted in
+    # gets nameless bytecode.
+    child_env.pop(NAMELESS_ENV, None)
+    if nameless_on:
+        child_env[NAMELESS_ENV] = "1"
     dialect_magic = 0
     if use_dialect:
         # The shared editor's magic and index field order, for this export only
         # (DESIGN.md §18.5). The key is GODOT_SCRIPT_ENCRYPTION_KEY, as above.
         dialect_magic, dialect_perm, _key = dialect_params_for_secret(secret, godot_ver, key_epoch=epoch)
         child_env[PACK_PARAMS_ENV] = format_pack_params(dialect_magic, dialect_perm)
+    if shared_editor:
         # Its own Godot cache, so it never shares editor_doc_cache-<major.minor>.res
         # with another build of the same Godot version (DESIGN.md §18.5). Godot reads
         # XDG_CACHE_HOME on Linux, the only platform the shared editor is built for.
@@ -634,6 +697,19 @@ def export_preset(
         )
     if use_dialect:
         _require_dialect_pack(artifact, dialect_magic, binary, godot_ver)
+    if nameless_on:
+        if artifact.suffix.lower() == ".zip":
+            raise UserError(
+                "nameless_bytecode does not support .zip exports yet; export a .pck", NEXT_EXPORT
+            )
+        _require_nameless_bytecode(
+            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
+            use_dialect=use_dialect,
+            secret=secret,
+            godot_tag=godot_ver,
+            key_epoch=epoch,
+            binary=binary,
+        )
     mangle_summary = ""
     if mangle_on:
         from fortressgd.core.mangle_report import analyze_project, summary_line
@@ -679,6 +755,7 @@ def export_preset(
         "template": str(template),
         "export_path": out_path or export_path,
         "dialect": "1" if use_dialect else "0",
+        "nameless_bytecode": "1" if nameless_on else "0",
         "export_mode": "export-pack" if use_dialect else "export-release",
         "mangle_scripts": "1" if mangle_on else "0",
         "minify_shaders": "1" if minify_on else "0",

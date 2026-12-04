@@ -87,10 +87,11 @@ if [ "$FGD_MODE" = "prebuild" ]; then
     SECRET_HASH="${SECRET_HASH:-0000000000000000}"
 fi
 if [ "$FGD_TARGET" = "editor" ]; then
-    # The editor writes packs and never loads the game's bytecode or checks
-    # signatures, so it needs only the dialect hooks. Its magic and field order
-    # come from FORTRESSGD_PACK_PARAMS at export time.
-    FGD_DEFINES="FORTRESSGD_DIALECT"
+    # The editor writes packs and bytecode, and never loads the game's bytecode or
+    # checks signatures: it needs the dialect hooks and the nameless save path.
+    # Its magic and field order come from FORTRESSGD_PACK_PARAMS at export time,
+    # and whether it writes nameless bytecode from FORTRESSGD_NAMELESS (#73).
+    FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT"
     [ "$FGD_PLATFORM" = "linux" ] || err "the shared editor is built for linux only"
 else
     printf '%s\n' "$SECRET_HASH" | grep -Eq '^[0-9a-f]{16}$' || err "FGD_SECRET_HASH must be the 16-hex secret_hash"
@@ -398,9 +399,12 @@ else
 fi
 
 if [ "$FGD_TARGET" = "editor" ]; then
-    # FORTRESSGD_DIALECT pulls in the editor header, which reads this variable.
+    # FORTRESSGD_DIALECT pulls in the editor header, which reads this variable,
+    # and FORTRESSGD_NAMELESS_EXPORT the code that reads FORTRESSGD_NAMELESS.
     grep -aqF "FORTRESSGD_PACK_PARAMS" "$BIN" \
         || err "editor was built without the FortressGD defines ($FGD_DEFINES)"
+    grep -aqF "FORTRESSGD_NAMELESS" "$BIN" \
+        || err "editor was built without the nameless save path ($FGD_DEFINES)"
 else
     # The FortressGD defines must reach the compiler. FORTRESSGD_SIGN_PACKS is in every
     # template, and only its code calls the Ed25519 verifier, so the verifier's curve

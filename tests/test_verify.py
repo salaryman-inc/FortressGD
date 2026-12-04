@@ -15,6 +15,7 @@ from fortressgd.core.gdc import (
     encode_gdsc,
     encode_ident_entry,
     encode_identifier_token,
+    has_debug_name_tables,
     parse_gdsc_engine_order,
 )
 from fortressgd.core.pack import PACK_DIR_ENCRYPTED, PACK_FILE_ENCRYPTED
@@ -447,6 +448,28 @@ class VerifyCliTests(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             parse_gdsc_engine_order(buggy)
         self.assertIn("out of bounds", str(ctx.exception).lower())
+
+    def test_nameless_moves_line_starts_into_fgdn(self) -> None:
+        """The binary tokenizer rebuilds NEWLINE and INDENT tokens from the line
+        and column table (scan()), so nameless bytecode moves it into FGDN with
+        the names instead of dropping it (#73). The stock tables stay empty."""
+        named = encode_gdsc(["health", "attack"], token_line_count=2, token_count=2)
+        nameless = encode_gdsc(["health", "attack"], nameless=True, token_line_count=2, token_count=2)
+        self.assertTrue(has_debug_name_tables(named))
+        self.assertFalse(has_debug_name_tables(nameless))
+        self.assertEqual(struct.unpack_from("<IIII", nameless, 12), (0, 0, 0, 2))
+        # The same 2 line starts (16 bytes each in the stock tables, 12 in FGDN).
+        fgdn = nameless.index(FGDN_MAGIC)
+        names = encode_ident_entry("health") + encode_ident_entry("attack")
+        starts = nameless[fgdn + 8 + len(names) :]
+        self.assertEqual(struct.unpack_from("<7I", starts), (2, 0, 1, 1, 1, 2, 1))
+        self.assertEqual(starts[28:], encode_identifier_token(0) + encode_identifier_token(1))
+        self.assertEqual(parse_gdsc_engine_order(nameless), (["health", "attack"], 2))
+        # A line table cut short fails, as the engine does.
+        cut = encode_gdsc(["health"], nameless=True, token_line_count=1)
+        with self.assertRaises(ValueError) as ctx:
+            parse_gdsc_engine_order(cut[:-4])
+        self.assertIn("FGDN line table", str(ctx.exception))
 
     def test_nameless_bytecode_verify_on_and_off(self) -> None:
         named = encode_gdsc(["health", "my_attack"], nameless=False)

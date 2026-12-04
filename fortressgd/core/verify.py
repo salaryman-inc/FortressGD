@@ -165,7 +165,7 @@ def verify_artifact(
         return result
 
     if nameless_bytecode:
-        named = _named_gdc_paths(data, listing, body_key)
+        named = named_gdc_paths(data, listing, body_key)
         if named:
             lines = ["debug name tables in packed .gdc (nameless_bytecode) in {0}".format(artifact.name)]
             for gdc_path in named:
@@ -308,7 +308,7 @@ def _shader_source_leaks(
     return leaks
 
 
-def _named_gdc_paths(data: bytes, listing: PackListing, aes_key: bytes | None) -> list[str]:
+def named_gdc_paths(data: bytes, listing: PackListing, aes_key: bytes | None) -> list[str]:
     """
     Packed .gdc files that still carry stock identifier or line tables.
 

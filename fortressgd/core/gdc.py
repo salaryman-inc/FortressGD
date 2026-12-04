@@ -9,6 +9,12 @@ TOKENIZER_VERSION = 101
 IDENT_XOR = 0xB6
 FGDN_MAGIC = b"FGDN"
 
+# Set to "1" by `fortressgd export` for one export when [production].nameless_bytecode
+# is true. The shared export editor (patches/common/fortressgd_editor_dialect.h)
+# then writes .gdc without the stock identifier and line tables (#73). Unset,
+# empty or "0": stock bytecode.
+NAMELESS_ENV = "FORTRESSGD_NAMELESS"
+
 # GDScriptTokenizer::Token::Type (gdscript_tokenizer.h). IDENTIFIER looks up
 # identifiers[] inside _binary_to_token.
 TOKEN_EMPTY = 0
@@ -58,13 +64,16 @@ def encode_gdsc(
     token_count: int = 0,
 ) -> bytes:
     """
-    Minimal uncompressed GDSC blob.
+    Minimal uncompressed GDSC blob with `token_line_count` line starts.
 
-    nameless=True omits the stock identifier/line tables (identifier_count=0,
-    token_line_count=0) and stores runtime names in an FGDN block *before*
-    the token stream — the same order the engine patch reads, so
-    _binary_to_token can resolve IDENTIFIER tokens.
+    nameless=True empties the stock identifier and line tables
+    (identifier_count=0, token_line_count=0) and stores what the engine needs
+    from them in an FGDN block *before* the token stream, the order the engine
+    patch reads: the names, so _binary_to_token can resolve IDENTIFIER tokens,
+    then each line start's (token index, line, column), from which the
+    tokenizer rebuilds NEWLINE and INDENT tokens.
     """
+    line_starts = [(i, i + 1, 1) for i in range(token_line_count)]
     if nameless:
         ident_count = 0
         ident_blob = b""
@@ -75,12 +84,16 @@ def encode_gdsc(
         lines = token_line_count
     contents = struct.pack("<IIII", ident_count, 0, lines, token_count) + ident_blob
     if lines:
-        contents += b"\x00" * (lines * 16)
+        contents += b"".join(struct.pack("<II", index, line) for index, line, _col in line_starts)
+        contents += b"".join(struct.pack("<II", index, col) for index, _line, col in line_starts)
     if nameless:
         trailer = bytearray(FGDN_MAGIC)
         trailer.extend(struct.pack("<I", len(identifiers)))
         for name in identifiers:
             trailer.extend(encode_ident_entry(name))
+        trailer.extend(struct.pack("<I", len(line_starts)))
+        for entry in line_starts:
+            trailer.extend(struct.pack("<III", *entry))
         contents += bytes(trailer)
     if token_count > 0:
         if not identifiers:
@@ -95,9 +108,10 @@ def parse_gdsc_engine_order(blob: bytes) -> tuple[list[str], int]:
     """
     Sequential parse matching patched GDScriptTokenizerBuffer::set_code_buffer.
 
-    Stock identifier table first; if that count is 0, load FGDN *before*
-    walking tokens. IDENTIFIER tokens look up identifiers[] the same way
-    _binary_to_token does — out of range is an error, not a skip.
+    Stock identifier table first; if it and the line table are empty, load FGDN
+    (names, then line starts) *before* walking tokens. IDENTIFIER tokens look up
+    identifiers[] the same way _binary_to_token does — out of range is an error,
+    not a skip.
     """
     blob = find_gdsc(blob) or blob
     if len(blob) < 12 or blob[:4] != GDSC_MAGIC:
@@ -116,13 +130,20 @@ def parse_gdsc_engine_order(blob: bytes) -> tuple[list[str], int]:
     for _ in range(const_count):
         raise ValueError("constants not supported in this parser")
     i += line_count * 16
-    if ident_count == 0 and i + 8 <= len(data) and data[i : i + 4] == FGDN_MAGIC:
+    if ident_count == 0 and line_count == 0 and i + 8 <= len(data) and data[i : i + 4] == FGDN_MAGIC:
         n = struct.unpack_from("<I", data, i + 4)[0]
         i += 8
         identifiers = []
         for _ in range(n):
             name, i = decode_ident_entry(data, i)
             identifiers.append(name)
+        if i + 4 > len(data):
+            raise ValueError("truncated FGDN line table")
+        starts = struct.unpack_from("<I", data, i)[0]
+        i += 4
+        if i + starts * 12 > len(data):
+            raise ValueError("truncated FGDN line table")
+        i += starts * 12
     resolved = 0
     for _ in range(token_count):
         if i >= len(data):
