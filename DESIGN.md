@@ -588,6 +588,7 @@ Minimum CI (implemented in `.github/workflows/ci.yml` and `e2e.yml`; see `docs/c
 Manual / nightly:
 
 - Unpacker fixtures when tools are available.
+- Unpacker canary (`.github/workflows/canary.yml`, #37), weekly and on demand: the **latest** release of each tested tool in `unpackers.lock.json`, resolved through the GitHub Releases API and checked against the sha256 of its download, runs the same tests against the newest e2e run's protected packs. A tool that gets past a protection opens one issue, `Canary: <tool> <version> recovers the sample export`; the next run in which every protection holds closes it. A tool that cannot read the vanilla export is reported apart, as `Canary: <tool> <version> cannot read the vanilla export`, never as a recovery. The pinned tests are unchanged: latest mode is a separate lock file the canary writes (`docs/ci.md`).
 
 ---
 

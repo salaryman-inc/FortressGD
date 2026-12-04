@@ -131,6 +131,38 @@ GH_TOKEN=... python3 -m tests.unpacker_pins --list
 
 It fails if an asset is missing, or if a download does not match the lock or GitHub's published digest. When you bump a pinned Godot tag, check each entry's `godot` range and re-pin any tool that does not cover the new tag.
 
+## Unpacker canary
+
+The pinned tests prove that known versions fail. They say nothing about a release from last week. `.github/workflows/canary.yml` ([#37](https://github.com/salaryman-inc/FortressGD/issues/37)) runs the **latest** release of every tested tool in the lock against the sample export, every Monday at 09:41 UTC (a few hours after the weekly e2e run) and on demand (Actions, Unpacker canary, Run workflow). The [badge](https://github.com/salaryman-inc/FortressGD/actions/workflows/canary.yml) in the README shows its last run on `main`: green only while every tool failed on every protected pack.
+
+**Packs.** The canary builds nothing. The e2e workflow's `canary-inputs` job bundles, per Godot version, the derived-key, dialect, nameless and `encrypt_strings` packs, the protected Windows build, and the sample project with the throwaway secret that run generated, into one `canary-inputs-<godot>` artifact kept for 8 days. The canary uses the newest e2e run on `main` whose two artifacts have not expired, or the run given in the `e2e_run_id` input. If there is none it fails and says to run End-to-end first. The secret is generated per e2e run and protects nothing else; like the packs, it is in a public artifact. No repository secret is used.
+
+**Latest releases.** The `prepare` job asks the Releases API for each tool's latest release (`/releases/latest`, so drafts and pre-releases are skipped), picks the asset named like the pinned one with the new tag in place of the pinned tag (`GDRE_tools-<tag>-linux.zip`, `GodotPCKExplorer_<tag>_native-console-linux-64.zip`, `keydot.exe`), downloads it, and checks its sha256 against GitHub's published digest when there is one. It writes `unpackers.latest.json`: a copy of the pinned entries with the new tag, URL and the sha256 of the download, and `"mode": "latest"`. It fails, naming the release's assets, if the asset is missing; update `asset_name_for` in `tests/canary.py` then. gdke is not run, as in e2e. `prepare` also exports the vanilla packs (the positive controls) with the official editor; it runs no unpacker.
+
+**Latest mode.** `tests/test_unpackers.py` reads `FORTRESSGD_UNPACKER_LOCK`. When it names a file with `"mode": "latest"` whose entries are tools the pinned lock names, with the same environment variable, binary and test, each test checks its asset against that file's sha256 instead of the pin. Without the variable nothing changes, and the e2e jobs do not set it. To run it locally:
+
+```bash
+GH_TOKEN=... python3 -m tests.canary latest-lock --out /tmp/latest
+# then the variables of the pinned run above, without FORTRESSGD_GDRE / FORTRESSGD_PCKEXPLORER, and:
+python3 -m tests.canary run --lock /tmp/latest/unpackers.latest.json --assets /tmp/latest \
+  --tools "GDRE Tools,GodotPCKExplorer" --godot 4.7.2 --project "$FORTRESSGD_UNPACKER_PROJECT" --out results.json
+```
+
+`run` sets `FORTRESSGD_UNPACKER_TESTS`, the lock and the tools' variables, runs each tool's test class, and writes one record per test: `passed`; `fell`, when the test raised `ProtectionFell` (the tool listed a protected pack's files, recovered script text or a string literal, decompiled nameless bytecode, or printed a key that opens the pack); `failed` or `error`, for anything else (a pack that is not what it should be, a timeout, a bad digest); or `skipped`. Before writing, it replaces the project's secret and every key derived from it (as `leakscan` lists them), any run of 32 or more hex digits and any 32-byte base64 value, and keeps the last 40 lines (3000 characters) of each test's output. The jobs that run the tools first register those values with `::add-mask::`, as `actions/build-templates` does.
+
+**Issues.** The `report` job is the only job with `issues: write`; it runs no tool, and reads the result files as untrusted data (tool names, versions and test names come from the lock and the checkout; output text is redacted again). It only edits open issues the workflow's bot opened. Per tool:
+
+| Result on both Godot versions | Issue |
+| --- | --- |
+| A protection test `fell`, and that version's controls passed | Opens `Canary: <tool> <version> recovers the sample export`, or updates the open one (retitled if the version changed). The body names the version, the pinned version, which protection fell (derived key, dialect, nameless, strings) on which Godot version, the asset's sha256, the run, and the trimmed output. |
+| Every control passed and every protection test passed | Closes that issue with a comment naming the run. |
+| A positive control failed: the tool cannot read the vanilla export | Never a recovery. Opens or updates `Canary: <tool> <version> cannot read the vanilla export` instead; closed once every control passes again. |
+| Any `failed`, `error` or `skipped` protection test, or no results (a job crashed) | No issue changes. |
+
+The run fails unless every tool held everywhere, so a recovery, a control failure, or a run that could not judge a tool is a red badge.
+
+**Forcing a positive.** Run the workflow with `force_positive` checked. The Linux jobs then point `FORTRESSGD_PROTECTED_PCK`, `FORTRESSGD_DIALECT_PCK`, `FORTRESSGD_NAMELESS_PCK` and `FORTRESSGD_STRINGS_PCK` at the vanilla export and set `FORTRESSGD_UNPACKER_FORCE_POSITIVE=1`, which skips the checks that an input really is protected (the harness refuses it outside latest mode). GDRE Tools and GodotPCKExplorer then read every "protected" pack, and the run opens their `recovers` issues, marked as a forced positive. KeyDot runs as usual: there is no vanilla Windows build. The next run without the input closes them. `tests/test_canary.py` checks the same open, update and close rules against a fake GitHub API.
+
 ## Mangler and shader minifier parity (optional, needs Godot)
 
 `tests/mangle_corpus/` holds golden cases for the GDScript mangler, which exists in Python (`fortressgd/core/mangle.py`, CLI exports) and GDScript (`fortressgd/plugin/addons/fortressgd/mangle.gd`, editor exports). `python3 tests/run.py` always checks the Python side. To check the GDScript side on the same cases, run with a Godot 4.6.2 / 4.7.2 binary:
@@ -166,6 +198,9 @@ The shader minifier exists twice the same way (`fortressgd/core/shader_minify.py
    The step-5 job also exports with `nameless_bytecode` and `dialect = false`. That export runs the shared editor, which writes a stock-format pack. The job checks, verifies and runs it the same way. Then it turns `nameless_bytecode` off and `encrypt_strings` on ([#19](https://github.com/salaryman-inc/FortressGD/issues/19)), exports, verifies, checks with `tests/strings_check.py` that every string constant is encrypted with the build's string key and the literal is in no decrypted `.gdc`, runs the game (which prints the literal, so the template decrypted it), and keeps the pack for step 9.
 8. on Godot 4.7.2, measures two warm relinks in that build image: a second project's template (another secret), and the first project's at `key_epoch = 1`. Then it runs the cross-build check below on the three templates.
 9. runs the pinned GDRE Tools and GodotPCKExplorer (above) against the derived-key, dialect, nameless and `encrypt_strings` packs, with a vanilla export by the official editor (`--export-pack`) as the positive control.
+10. bundles those packs, the protected Windows build and the sample project into `canary-inputs-<godot>` for the [unpacker canary](#unpacker-canary).
+
+`.github/workflows/canary.yml` runs weekly and on demand: the latest release of each unpacker against the newest e2e run's packs, with the issue rules above.
 
 ### Cross-build check
 
