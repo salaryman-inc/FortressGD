@@ -46,7 +46,7 @@ func on_jump() -> void:
 
 Names that scenes and resources refer to are left unmangled automatically: `@export` vars, methods connected in the editor, AnimationPlayer method and property tracks, and autoload names. The mangler keeps every identifier that appears in a `.tscn`, `.tres` or `project.godot` out of the rename map. Binary `.scn` / `.res` files cannot be scanned: export prints a warning for each. Save scenes and resources as text (`.tscn` / `.tres`) when mangling is on.
 
-With `[production].rewrite_scenes = true`, `fortressgd export` renames these too where it can follow the reference to a script, and rewrites the scenes to match. It cannot follow names inside strings (`NodePath("/root/GameState")`, `get_node("...")`), properties set on nodes without a game script, connections to nodes outside the scene, or tracks of an `Animation` saved as its own `.tres`; those keep their names. Prefer direct references (`GameState.x`, `@export var target: Node`) to string paths.
+With `[production].rewrite_scenes = true`, `fortressgd export` renames these too where it can follow the reference to a script, and rewrites the scenes to match. It cannot follow names inside strings (`NodePath("/root/GameState")`, `get_node("...")`), properties set on nodes without a game script, connections to nodes outside the scene, or tracks of an `Animation` saved as its own `.tres`; those keep their names. Prefer direct references (`GameState.x`, `@export var target: Node`) to string paths. With it on, keep the vars of resources the game saves to `user://` under `## fortressgd:keep`, or saves from another build lose them.
 
 ## See what stays readable
 

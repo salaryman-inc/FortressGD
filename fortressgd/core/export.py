@@ -328,7 +328,8 @@ def _require_scene_names_renamed(
 ) -> None:
     """Fail when a packed scene, resource or project.binary still holds a name the
     mangler renamed (rewrite_scenes, #34): Godot packed a stale converted scene,
-    or the rewrite missed a reference. Runs whatever verify_on_export says."""
+    or the rewrite missed a reference. With verify_on_export off; otherwise
+    verify_with_config runs the same check."""
     from fortressgd.core.pack_dialect import dialect_params_for_secret, read_dialect_listing
     from fortressgd.core.verify import read_stock_listing, scene_name_problems
 
@@ -696,6 +697,9 @@ def export_preset(
             "scenes reference, which only the mangler does",
             NEXT_DOCTOR,
         )
+    if rewrite_scenes and mangle_on and str(out_path or export_path).lower().endswith(".zip"):
+        # The scene check reads the packed scenes; refuse before Godot runs.
+        raise UserError("rewrite_scenes does not support .zip exports yet; export a .pck", NEXT_EXPORT)
     # Shaders ship as text; with minify_shaders they ship without comments or
     # spacing (#32). Rewritten on disk for Godot's run and restored after it, as
     # the mangled scripts are. Read and checked here, before the mangler writes
@@ -841,11 +845,8 @@ def export_preset(
             binary=binary,
             plain_strings=plain_strings,
         )
-    if rewrite_scenes and mangle_on:
-        if artifact.suffix.lower() == ".zip":
-            raise UserError(
-                "rewrite_scenes does not support .zip exports yet; export a .pck", NEXT_EXPORT
-            )
+    if rewrite_scenes and mangle_on and not _production_verify_on_export(cfg):
+        # With verify_on_export, verify_with_config below runs the same check.
         _require_scene_names_renamed(
             verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
             use_dialect=use_dialect,

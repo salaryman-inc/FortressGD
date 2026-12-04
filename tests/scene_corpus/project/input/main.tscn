@@ -22,7 +22,7 @@ tracks/0/keys = {
 "method": &"strike"
 }, {
 "args": [],
-"method": &"finish"
+"method": &"wrap_up"
 }]
 }
 tracks/1/type = "value"

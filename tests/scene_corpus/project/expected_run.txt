@@ -1,0 +1,5 @@
+Player ready speed=42.5 health=9 weapon=Blade:3 buddy=/root/Main/Label
+Boss ready speed=99.0 health=50 weapon=none buddy=none
+hitbox poked by Player
+main saw damage 3, total hits 0
+finished log=[3]

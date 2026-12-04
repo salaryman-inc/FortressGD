@@ -2,12 +2,10 @@
   "GameState": "_f6104d072b3",
   "_on_hitbox_poked": "_f0903801828",
   "_on_player_took_damage": "_f66d7c2fe24",
-  "amount": "_f7dfb7e8c57",
   "buddy": "_f8b18b7b200",
   "by": "_fabad071062",
   "damage_amount": "_fb1f3973462",
   "damage_log": "_f5032e21b4c",
-  "finish": "_f7ee07f9c92",
   "gear": "_f18805fb0a0",
   "max_health": "_f64d7bd242f",
   "move_speed": "_f1d4110a180",
@@ -15,5 +13,6 @@
   "poked": "_f6116f9282a",
   "strike": "_fab5e2ba47f",
   "took_damage": "_fa257d809eb",
-  "weapon_title": "_f6864a530c3"
+  "weapon_title": "_f6864a530c3",
+  "wrap_up": "_f33443defa6"
 }

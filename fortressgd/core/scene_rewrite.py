@@ -227,7 +227,7 @@ def parse_resource_text(text: str) -> list[Section]:
                 )
                 pos = end
                 continue
-            if ch.isalpha() or ch == "_":
+            if (ch.isascii() and ch.isalpha()) or ch == "_":
                 m = _WORD.match(text, pos)
                 assert m is not None
                 toks.append(RTok("ident", m.group(0), pos, m.end()))
@@ -700,15 +700,17 @@ def _analyze_scene(plan: ScenePlan, rel: str, sections: list[Section], resolver:
     # [(mixer node path, root_node)].
     owners: dict[str, list[tuple[tuple[str, ...], str]]] = {}
     for node in nodes.values():
-        libraries = node.section.prop("libraries")
-        if libraries is None:
+        # `libraries = {&"": SubResource(...)}`, or one `libraries/<name> =
+        # SubResource(...)` key per library, as Godot 4.6 saves a new scene.
+        library_props = [p for p in node.section.props if p.key == "libraries" or p.key.startswith("libraries/")]
+        if not library_props:
             continue
         root_prop = node.section.prop("root_node")
         root_node = ".."
         if root_prop is not None:
             tok = _nodepath_token(root_prop.value)
             root_node = unescape(tok.text) if tok is not None else "\0"
-        for lib_id in _calls(libraries.value, "SubResource"):
+        for lib_id in [i for p in library_props for i in _calls(p.value, "SubResource")]:
             lib = sub_by_id.get(lib_id)
             data = lib.prop("_data") if lib is not None else None
             if data is None:
@@ -769,7 +771,8 @@ def _analyze_scene(plan: ScenePlan, rel: str, sections: list[Section], resolver:
                         node_part = unescape(tok.text).split(":", 1)[0]
                         track_paths[m.group(1)] = (node_part, track_targets(anim_id, node_part))
 
-        is_project = rel.split("/")[-1] == "project.godot"
+        # Only the root project.godot is the project's; Godot ignores others.
+        is_project = rel == "project.godot"
         if is_project:
             # project.binary keys are "<section>/<key>": section names ship too.
             plan.exclude(_WORD.findall(sec.tag), rel)
@@ -862,8 +865,10 @@ def plan_scene_rewrite(root: Path, scripts: dict[str, str]) -> ScenePlan:
         words = binary_resource_words(path.read_bytes())
         if words is None:
             errors.append(
-                "cannot scan compressed binary resource {0} for scene references; save it "
-                "uncompressed or as text (.tscn/.tres), or turn off rewrite_scenes".format(rel)
+                "cannot scan compressed binary resource {0} for scene references; save it as "
+                "text (.tscn/.tres), or turn off Editor Settings > filesystem/on_save/"
+                "compress_binary_resources and save it again (addon files too), or turn off "
+                "rewrite_scenes".format(rel)
             )
             continue
         plan.exclude(words, rel)
@@ -871,6 +876,12 @@ def plan_scene_rewrite(root: Path, scripts: dict[str, str]) -> ScenePlan:
     if errors:
         raise MangleError("; ".join(errors))
     plan.exclude(GODOT_FORMAT_NAMES, FORMAT_REASON)
+    # Node paths in scripts ($"/root/GameState", $Hud/Score, %Menu) name nodes,
+    # and autoloads by their node name: the rewrite does not follow them.
+    for rel, source in sorted(scripts.items()):
+        for tok in tokenize(source):
+            if tok.kind == "nodepath":
+                plan.exclude(_WORD.findall(tok.value[1:]), rel)
     reserved = reserved_names()
     plan.autoloads -= reserved
     for rel in list(plan.occurrences):
@@ -930,31 +941,41 @@ def _bare(path: str) -> str:
     return path[len("res://") :] if path.startswith("res://") else path
 
 
-def _rsrc_strings(data: bytes, word: bytes) -> bool:
-    """True when ``word`` occurs as a whole identifier inside a length-prefixed,
-    NUL-terminated string of a binary resource (save_unicode_string)."""
-    start = 0
-    n = len(data)
+def _rsrc_leaks(data: bytes, names: list[str]) -> list[str]:
+    """The names that occur as a whole identifier inside a length-prefixed,
+    NUL-terminated string of a binary resource (save_unicode_string). One regex
+    pass over the data; each hit is checked against the u32 length before it."""
+    wanted = {n.encode("ascii") for n in names if n.isascii()}
+    if not wanted:
+        return []
+
+    def compile_for(words: set[bytes]) -> re.Pattern[bytes]:
+        alternation = b"|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
+        return re.compile(rb"(?<![A-Za-z0-9_])(?:" + alternation + rb")(?![A-Za-z0-9_])")
+
+    pattern = compile_for(wanted)
+    found: set[bytes] = set()
+    pos = 0
     while True:
-        at = data.find(word, start)
-        if at < 0:
-            return False
-        start = at + 1
-        end_word = at + len(word)
-        if (at > 0 and _is_word_byte(data[at - 1])) or (end_word < n and _is_word_byte(data[end_word])):
-            continue
-        nul = data.find(b"\0", end_word)
+        m = pattern.search(data, pos)
+        if m is None:
+            break
+        pos = m.start() + 1
+        word = m.group(0)
+        nul = data.find(b"\0", m.end())
         if nul < 0:
-            continue
-        lo = max(4, at - 4096)
-        for s in range(at, lo - 1, -1):
-            if s < at and data[s] == 0:
+            break
+        # The string holds no NUL, so it starts just after the last NUL before the
+        # hit, or a few bytes later when the length's high bytes are not zero.
+        prev = data.rfind(b"\0", 0, m.start())
+        for s in range(prev + 1, min(prev + 5, m.start() + 1)):
+            if s >= 4 and (struct.unpack_from("<I", data, s - 4)[0] & 0x7FFFFFFF) == nul - s + 1:
+                found.add(word)
+                if found == wanted:
+                    return sorted(w.decode("ascii") for w in found)
+                pattern = compile_for(wanted - found)
                 break
-            if s >= 4:
-                length = struct.unpack_from("<I", data, s - 4)[0] & 0x7FFFFFFF
-                if length == nul - s + 1:
-                    return True
-    return False
+    return sorted(w.decode("ascii") for w in found)
 
 
 def _is_word_byte(b: int) -> bool:
@@ -1003,10 +1024,10 @@ def leaked_original_names(path: str, body: bytes, originals: Iterable[str]) -> l
         if path.endswith(".binary"):
             words = _ecfg_words(body)
         else:
-            words = set(_WORD.findall(body.decode("utf-8", "replace")))
+            words = resource_text_words(body.decode("utf-8", "replace"))
         return [n for n in names if n in words]
     if body[:4] == RSRC_MAGIC:
-        return [n for n in names if _rsrc_strings(body, n.encode("ascii", "ignore") or b"\0")]
+        return _rsrc_leaks(body, names)
     if body[:4] == RSCC_MAGIC:
         return ["<compressed resource: cannot check>"]
     return [n for n in names if n in resource_text_words(body.decode("utf-8", "replace"))]
@@ -1030,8 +1051,17 @@ def resource_text_words(text: str) -> set[str]:
     return words
 
 
+# Imported assets (a glTF converted to a compressed .scn, meshes, textures): made by
+# importers from source files, never from the project's scenes, so they cannot
+# hold a rewritten reference. Converted project scenes live in .godot/exported/.
+IMPORTED_DIR = ".godot/imported/"
+
+
 def is_packed_resource(path: str) -> bool:
-    return path.endswith(PACKED_RESOURCE_SUFFIXES) or _bare(path) in PACKED_PROJECT_FILES
+    path = _bare(path)
+    if path.startswith(IMPORTED_DIR):
+        return False
+    return path.endswith(PACKED_RESOURCE_SUFFIXES) or path in PACKED_PROJECT_FILES
 
 
 __all__ = [

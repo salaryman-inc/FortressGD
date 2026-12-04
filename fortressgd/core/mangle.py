@@ -26,6 +26,9 @@ KEEP_ANNOTATION = "fortressgd:keep"
 MANGLE_INFO = "fortressgd-mangle-v2"
 MANGLE_KEY_INFO = b"fortressgd.mangle.key.v1"
 RESERVED_JSON_NAME = "mangle_reserved.json"
+# Every engine class member (tests/engine_members.py): bare names in scripts can
+# refer to them, so a user declaration with the same name is never renamed.
+ENGINE_MEMBERS_JSON_NAME = "engine_members.json"
 MAP_SUFFIX = ".fortressgd.map.json"
 # Source maps live in the project, outside every export folder, so uploading a
 # build cannot publish them. The leading dot and .gdignore keep Godot out.
@@ -77,7 +80,8 @@ def reserved_json_path() -> Path:
 
 
 @lru_cache(maxsize=1)
-def reserved_names() -> frozenset[str]:
+def base_reserved_names() -> frozenset[str]:
+    """Keywords, lifecycle callbacks and global engine names (mangle_reserved.json)."""
     data = json.loads(reserved_json_path().read_text(encoding="utf-8"))
     names: set[str] = set()
     for key in ("keywords", "lifecycle", "engine"):
@@ -86,6 +90,22 @@ def reserved_names() -> frozenset[str]:
             raise ValueError("{0}: {1} must be an array of strings".format(reserved_json_path(), key))
         names.update(raw)
     return frozenset(names)
+
+
+@lru_cache(maxsize=1)
+def engine_member_names() -> frozenset[str]:
+    """Every engine class member (engine_members.json, tests/engine_members.py)."""
+    members_path = plugin_source_dir() / ENGINE_MEMBERS_JSON_NAME
+    members = json.loads(members_path.read_text(encoding="utf-8")).get("names")
+    if not isinstance(members, list) or not all(isinstance(x, str) for x in members):
+        raise ValueError("{0}: names must be an array of strings".format(members_path))
+    return frozenset(members)
+
+
+@lru_cache(maxsize=1)
+def reserved_names() -> frozenset[str]:
+    """Names the mangler never renames."""
+    return base_reserved_names() | engine_member_names()
 
 
 def derive_mangle_key(secret: bytes) -> str:
@@ -279,7 +299,11 @@ def find_unsafe_calls(source: str, filename: str = "<gdscript>") -> list[UnsafeC
 
 
 def collect_user_identifiers(
-    source: str, skipped: dict[str, set[str]] | None = None, *, include_exports: bool = False
+    source: str,
+    skipped: dict[str, set[str]] | None = None,
+    *,
+    include_exports: bool = False,
+    reserved: frozenset[str] | None = None,
 ) -> set[str]:
     """Names this script declares that the mangler may rename.
 
@@ -287,11 +311,13 @@ def collect_user_identifiers(
     the reason (``class_name``, ``@export``, ``fortressgd:keep``); engine and
     lifecycle names are not recorded. ``include_exports``: ``@export`` variables
     are candidates too, because the scene rewrite (#34) renames their values in
-    scenes and resources.
+    scenes and resources. ``reserved``: names never collected (default
+    ``reserved_names()``).
     """
     tokens = tokenize(source)
     keep_same, keep_only, nonempty = _keep_maps(tokens)
-    reserved = reserved_names()
+    if reserved is None:
+        reserved = reserved_names()
     user: set[str] = set()
     class_names: set[str] = set()
     i = 0

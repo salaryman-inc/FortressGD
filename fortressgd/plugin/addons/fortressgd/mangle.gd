@@ -4,6 +4,8 @@ extends RefCounted
 ## Algorithm matches core/mangle.py (HMAC under the mangler key, keep annotation, reserved JSON).
 
 const RESERVED_PATH := "res://addons/fortressgd/mangle_reserved.json"
+## Every engine class member: never renamed (core/mangle.py ENGINE_MEMBERS_JSON_NAME).
+const ENGINE_MEMBERS_PATH := "res://addons/fortressgd/engine_members.json"
 const KEEP_PREFIX := "## fortressgd:keep"
 # v2: names are an HMAC under a key derived from the project secret, not a hash
 # of the public secret_hash. Must match core/mangle.py.
@@ -47,6 +49,10 @@ static func reserved_names() -> Dictionary:
 		if typeof(arr) != TYPE_ARRAY:
 			continue
 		for item in arr:
+			out[str(item)] = true
+	var members: Variant = JSON.parse_string(FileAccess.get_file_as_string(ENGINE_MEMBERS_PATH))
+	if typeof(members) == TYPE_DICTIONARY and typeof(members.get("names", null)) == TYPE_ARRAY:
+		for item in members["names"]:
 			out[str(item)] = true
 	return out
 
@@ -212,6 +218,10 @@ static func apply_project(key: String) -> Dictionary:
 ## Mirrors core/mangle.py mangle_scripts; tests/mangle_corpus checks both.
 static func mangle_sources(files: Dictionary, key: String, exclude: Dictionary = {}) -> Dictionary:
 	var reserved := reserved_names()
+	# Without the engine member list the mangler would rename names engine classes
+	# use (velocity, text) and break the game: fail closed.
+	if not reserved.has("_ready") or not reserved.has("velocity"):
+		return {"ok": false, "error": "cannot read %s and %s; reinstall the plugin (fortressgd init)" % [RESERVED_PATH, ENGINE_MEMBERS_PATH], "sources": {}, "mapping": {}}
 	var hits: Array = []
 	var paths: Array = files.keys()
 	paths.sort()

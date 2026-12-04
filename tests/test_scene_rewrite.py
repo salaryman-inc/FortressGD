@@ -40,19 +40,12 @@ from tests.scene_corpus.regen import CORPUS, CORPUS_SECRET_HEX, expected, iter_c
 from tests.support import PKG, ROOT, base_env, run_fortressgd
 
 PROJECT = CORPUS / "project" / "input"
-EXPECTED_RUN = [
-    "Player ready speed=42.5 health=9 weapon=Blade:3 buddy=/root/Main/Label",
-    "Boss ready speed=99.0 health=50 weapon=none buddy=none",
-    "hitbox poked by Player",
-    "main saw damage 3, total hits 0",
-    "finished log=[3]",
-]
 
 
 class CorpusTests(unittest.TestCase):
     def test_corpus_has_cases(self) -> None:
         names = {case.name for case in iter_cases()}
-        self.assertGreaterEqual(names, {"project", "unfollowable", "binary_resource", "compressed_binary"})
+        self.assertGreaterEqual(names, {"project", "godot46_saved", "unfollowable", "binary_resource", "compressed_binary"})
 
     def test_rewrite_matches_corpus(self) -> None:
         for case in iter_cases():
@@ -63,8 +56,12 @@ class CorpusTests(unittest.TestCase):
         """#34's acceptance sample: an editor-connected signal, an exported var set in
         a scene, an animation method track and an autoload, all renamed."""
         mapping = expected(CORPUS / "project")["mapping"]
-        for name in ("took_damage", "_on_player_took_damage", "move_speed", "max_health", "strike", "finish", "GameState"):
+        for name in ("took_damage", "_on_player_took_damage", "move_speed", "max_health", "strike", "wrap_up", "GameState"):
             self.assertIn(name, mapping)
+        # Godot 4.6 saves animation libraries as `libraries/<name>` keys.
+        saved = expected(CORPUS / "godot46_saved")["mapping"]
+        for name in ("apply_hit", "armor", "got_hit", "on_got_hit", "max_hp"):
+            self.assertIn(name, saved)
 
     def test_unfollowable_references_keep_their_names(self) -> None:
         mapping = expected(CORPUS / "unfollowable")["mapping"]
@@ -98,19 +95,20 @@ class CorpusTests(unittest.TestCase):
                            capture_output=True, text=True, timeout=300)
             proc = subprocess.run([godot, "--headless", "--path", str(project), "--quit-after", "2000"],
                                   capture_output=True, text=True, timeout=300)
-            lines = [line for line in proc.stdout.splitlines() if line and not line.startswith("Godot Engine")]
-            self.assertNotIn("ERROR", proc.stderr, proc.stderr)
-            self.assertNotIn("SCRIPT ERROR", proc.stdout + proc.stderr)
-            return lines
+            self.assertNotIn("ERROR", proc.stdout + proc.stderr, proc.stdout + proc.stderr)
+            return [line for line in proc.stdout.splitlines() if line and not line.startswith("Godot Engine")]
 
-        with tempfile.TemporaryDirectory() as tmp:
-            project = Path(tmp) / "project"
-            shutil.copytree(PROJECT, project)
-            self.assertEqual(run(project), EXPECTED_RUN)
-            result = expected(CORPUS / "project")
-            for rel, text in result["files"].items():
-                (project / rel).write_text(text, encoding="utf-8", newline="")
-            self.assertEqual(run(project), EXPECTED_RUN)
+        cases = [case for case in iter_cases() if (case / "expected_run.txt").is_file()]
+        self.assertGreaterEqual(len(cases), 2)
+        for case in cases:
+            with self.subTest(case=case.name), tempfile.TemporaryDirectory() as tmp:
+                want = (case / "expected_run.txt").read_text(encoding="utf-8").splitlines()
+                project = Path(tmp) / "project"
+                shutil.copytree(case / "input", project)
+                self.assertEqual(run(project), want, "before the rewrite")
+                for rel, text in expected(case)["files"].items():
+                    (project / rel).write_text(text, encoding="utf-8", newline="")
+                self.assertEqual(run(project), want, "after the rewrite")
 
 
 class ParserTests(unittest.TestCase):
@@ -146,6 +144,10 @@ class ParserTests(unittest.TestCase):
             parse_resource_text('[node name="A]\n')
         with self.assertRaises(ResourceParseError):
             parse_resource_text('[node name="A" type="Node"]\nx = "never closed\n')
+
+    def test_non_ascii_letter_in_a_value(self) -> None:
+        sections = parse_resource_text('[node name="A" type="Node"]\nx = caf\u00e9\n')
+        self.assertEqual([t.text for t in sections[1].props[0].value], ["caf", "\u00e9"])
 
     def test_unescape(self) -> None:
         self.assertEqual(unescape(r"a\tbé\\"), "a\tbé\\")
@@ -232,6 +234,25 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.autoloads, {"State"})
         self.assertIn("autoload", plan.excluded)
 
+    def test_only_the_root_project_godot_declares_autoloads(self) -> None:
+        _root, plan = self._plan({
+            "state.gd": "extends Node\n",
+            "old/project.godot": 'config_version=5\n\n[autoload]\n\nState="*res://state.gd"\n',
+        })
+        self.assertEqual(plan.autoloads, set())
+
+    def test_node_paths_in_scripts_keep_their_names(self) -> None:
+        _root, plan = self._plan({
+            "a.gd": 'extends Node\nfunc _ready():\n\tprint($"/root/GameState", $Hud/Score, %Menu)\n',
+        })
+        for name in ("root", "GameState", "Hud", "Score", "Menu"):
+            self.assertIn(name, plan.excluded)
+
+    def test_compressed_binary_error_names_the_editor_setting(self) -> None:
+        with self.assertRaises(MangleError) as ctx:
+            self._plan({"a.gd": "extends Node\n", "level.scn": b"RSCC\x02\0\0\0junk"})
+        self.assertIn("compress_binary_resources", str(ctx.exception))
+
     def test_format_names_are_always_kept(self) -> None:
         _root, plan = self._plan({"a.gd": "extends Node\nvar nodes := 1\n"})
         self.assertTrue(GODOT_FORMAT_NAMES <= set(plan.excluded))
@@ -280,6 +301,23 @@ class LeakCheckTests(unittest.TestCase):
         leaked = leaked_original_names("main.scn", body, ["move_speed", "max_health", "names", "move"])
         # Only whole names inside a length-prefixed string count; format names never do.
         self.assertEqual(leaked, ["move_speed"])
+
+    def test_names_deep_in_a_long_binary_string(self) -> None:
+        text = b"extends Node\n" + b"#" * 20000 + b"\nfunc deep_name():\n\tpass\n"
+        body = b"RSRC" + b"\0" * 16 + struct.pack("<I", len(text) + 1) + text + b"\0"
+        self.assertEqual(leaked_original_names("a.res", body, ["deep_name", "other"]), ["deep_name"])
+
+    def test_imported_assets_are_not_checked(self) -> None:
+        from fortressgd.core.scene_rewrite import is_packed_resource
+
+        self.assertFalse(is_packed_resource("res://.godot/imported/model.gltf-0123.scn"))
+        self.assertTrue(is_packed_resource("res://.godot/exported/1/export-0123-main.scn"))
+        self.assertTrue(is_packed_resource("res://levels/a.tres"))
+        self.assertTrue(is_packed_resource("project.binary"))
+
+    def test_project_godot_comments_are_not_names(self) -> None:
+        body = b"; move_speed is set in player.tscn\nconfig_version=5\n"
+        self.assertEqual(leaked_original_names("project.godot", body, ["move_speed"]), [])
 
     def test_compressed_binary_resource(self) -> None:
         self.assertEqual(leaked_original_names("a.scn", b"RSCC\x02junk", ["x"]), ["<compressed resource: cannot check>"])
@@ -408,9 +446,34 @@ class ExportTests(unittest.TestCase):
             root = self._project(tmp)
             before = self._snapshot(root)
             proc, _seen = self._export(root, FGD_STUB_STALE_DIR=str(PROJECT))
-            self.assertNotEqual(proc.returncode, 0, proc.stdout)
+            self.assertEqual(proc.returncode, 2, proc.stderr + proc.stdout)
+            self.assertIn("renamed names still in packed scenes or resources (rewrite_scenes)", proc.stderr)
+            self.assertIn("main.tscn:", proc.stderr)
+            self.assertEqual(self._snapshot(root), before)
+
+    def test_without_verify_on_export_a_stale_scene_still_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            toml = root / ".fortressgd.toml"
+            toml.write_text(
+                toml.read_text(encoding="utf-8").replace("verify_on_export = true", "verify_on_export = false"),
+                encoding="utf-8",
+            )
+            proc, _seen = self._export(root, FGD_STUB_STALE_DIR=str(PROJECT))
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
             self.assertIn("rewrite_scenes: renamed names are still in packed scenes or resources", proc.stderr)
             self.assertIn("main.tscn:", proc.stderr)
+
+    def test_zip_export_is_refused_before_godot_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            presets = root / "export_presets.cfg"
+            presets.write_text(presets.read_text(encoding="utf-8").replace("game.x86_64", "game.zip"), encoding="utf-8")
+            before = self._snapshot(root)
+            proc, seen = self._export(root)
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            self.assertIn("rewrite_scenes does not support .zip exports", proc.stderr)
+            self.assertEqual(seen, {}, "Godot must not run")
             self.assertEqual(self._snapshot(root), before)
 
     def test_rewrite_scenes_needs_mangle_scripts(self) -> None:
@@ -463,6 +526,39 @@ class VerifyTests(unittest.TestCase):
             path.write_text("{}", encoding="utf-8")
             with self.assertRaises(VerifyError):
                 renamed_names_from_map(path)
+
+
+class EngineMemberTests(unittest.TestCase):
+    def test_engine_members_are_reserved(self) -> None:
+        from fortressgd.core.mangle import reserved_names
+
+        reserved = reserved_names()
+        for name in ("velocity", "text", "position", "play", "body_entered", "NOTIFICATION_READY"):
+            self.assertIn(name, reserved)
+
+    def test_the_editor_mangler_reads_them_and_fails_closed(self) -> None:
+        mangle_gd = (PKG / "plugin" / "addons" / "fortressgd" / "mangle.gd").read_text(encoding="utf-8")
+        self.assertIn('"res://addons/fortressgd/engine_members.json"', mangle_gd)
+        self.assertIn('not reserved.has("velocity")', mangle_gd)
+
+    def test_the_list_covers_this_godots_api(self) -> None:
+        if os.environ.get("FORTRESSGD_GODOT_TESTS") != "1":
+            self.skipTest("set FORTRESSGD_GODOT_TESTS=1 to dump the engine API from Godot")
+        from fortressgd.core.errors import UserError
+        from fortressgd.core.export import find_godot_bin
+        from tests.engine_members import ENGINE_MEMBERS, api_member_names
+
+        try:
+            godot = find_godot_bin(os.environ)
+        except UserError:
+            self.skipTest("no Godot binary found (GODOT / FORTRESSGD_GODOT / PATH)")
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([godot, "--headless", "--dump-extension-api"], cwd=tmp,
+                           capture_output=True, text=True, timeout=300)
+            api = json.loads((Path(tmp) / "extension_api.json").read_text(encoding="utf-8"))
+        listed = set(json.loads(ENGINE_MEMBERS.read_text(encoding="utf-8"))["names"])
+        missing = sorted(api_member_names(api) - listed)
+        self.assertEqual(missing, [], "run tests/engine_members.py with this Godot's extension_api.json")
 
 
 class MangleIntegrationTests(unittest.TestCase):

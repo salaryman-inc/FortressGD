@@ -16,6 +16,6 @@ func strike() -> void:
 	$Player.apply_damage(3)
 
 
-func finish() -> void:
+func wrap_up() -> void:
 	print("finished log=%s" % [damage_log])
 	get_tree().quit()

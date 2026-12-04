@@ -221,14 +221,15 @@ jobs:
             echo "error: a Godot shader test was skipped" >&2
             exit 1
           fi
-      # The scene rewrite (#34): the corpus project prints the same lines under
-      # Godot before and after its scenes, resources and scripts are rewritten.
-      - name: Scene rewrite under Godot
+      # The scene rewrite (#34): each runnable corpus project prints the same lines
+      # under Godot before and after its scenes, resources and scripts are
+      # rewritten, and the reserved engine member list covers this Godot's API.
+      - name: Scene rewrite and engine member list under Godot
         env:
           FORTRESSGD_GODOT_TESTS: "1"
         run: |
           set -euo pipefail
-          python -m unittest -v tests.test_scene_rewrite.CorpusTests 2>&1 | tee "$RUNNER_TEMP/scenes.log"
+          python -m unittest -v tests.test_scene_rewrite.CorpusTests tests.test_scene_rewrite.EngineMemberTests 2>&1 | tee "$RUNNER_TEMP/scenes.log"
           if grep -q "skipped" "$RUNNER_TEMP/scenes.log"; then
             echo "error: the Godot scene rewrite test was skipped" >&2
             exit 1
