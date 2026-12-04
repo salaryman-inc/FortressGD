@@ -14,7 +14,7 @@ from urllib.error import HTTPError, URLError
 
 from tests import support
 
-URL = support.UPSTREAM_RAW.format(tag="4.6.2", path="core/io/file_access_pack.cpp")
+URL = support.UPSTREAM_RAW.format(commit="001aa128b1cd80dc4e47e823c360bccf45ed6bad", path="core/io/file_access_pack.cpp")
 BODY = b"// upstream source\n"
 
 

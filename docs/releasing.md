@@ -38,6 +38,45 @@ gh attestation verify oci://ghcr.io/salaryman-inc/fortressgd-build@sha256:<diges
 
 To use no prebuilt toolchain at all, build with `fortressgd templates build --from-source`. It compiles all of Godot in a fresh container from the patches in the package.
 
+## Verifying a template
+
+A relink is reproducible. The same project (secret, `key_epoch` and `sign_packs`) relinked in the same build image gives a byte-identical template. The e2e workflow checks this for Linux by relinking one project twice. For Windows, it checks that the template carries no link time. So anyone who holds the project's secret can rebuild a template and compare it with the one they were given, for example from the `build-templates` Action or a teammate.
+
+Each cached template has a manifest next to it, `<template>.manifest.json`, which records what it was built from:
+
+- `godot_commit`: the upstream Godot commit. `patches/<tag>/godot-commit` pins it, a build refuses a clone of the tag at any other commit, and CI checks that the tag still points there.
+- `patchset_id`: the patches and fixed files compiled in.
+- `build_image`: the image the relink ran in. With a release install it is `ghcr.io/salaryman-inc/fortressgd-build@sha256:<digest>` from `images.lock.json`, which you can check with `gh attestation verify` (above).
+- `build_image_id`: Docker's content id for that image.
+
+To check a template, run these in the project:
+
+```bash
+t=~/.cache/fortressgd/templates/godot-4.7.2-template_release-linux-x86_64-fgd<patchset>-<secret_hash>-g6
+mv "$t" /tmp/to-check                # the cache holds one template per name
+jq '{build_image, key_epoch, require_signature}' "$t.manifest.json"
+fortressgd templates build --godot 4.7.2 --platform linux --image "$(jq -r .build_image "$t.manifest.json")"
+cmp /tmp/to-check "$t" && echo "same template"
+```
+
+Pass `--key-epoch` and `--require-signature` if the manifest shows a non-zero epoch or `true`. If the template was built in a local image (`fortressgd-build:godot…`, a source checkout's image), rebuild on that machine. Another machine's local image is a different build, as the next section explains.
+
+### What does not reproduce
+
+A rebuilt build image does not have the published image's digest, and FortressGD does not promise that it relinks byte-identical templates. Rebuild a template only in the image named in its manifest. A rebuilt image differs for these reasons:
+
+- **Ubuntu packages.** `Dockerfile.templates` installs the compiler and libraries from the live Ubuntu archive, so a later rebuild can get newer versions. The base image is pinned by digest, and the image lists every package version it got in `/usr/share/fortressgd/fortressgd-toolchain.txt`:
+
+  ```bash
+  docker run --rm --entrypoint cat <image> /usr/share/fortressgd/fortressgd-toolchain.txt
+  ```
+
+  Pinning a dated [snapshot](https://snapshot.ubuntu.com) would fix the versions, but in testing it served packages at tens of kB/s, against seconds from the archive, which is too slow for a release build.
+- **Layer metadata.** Every layer records file modification times, and apt and dpkg leave logs and caches. Each image build writes new ones.
+- **The compiled tree.** SCons's database (`.sconsign.dblite`) records the time of each file it built.
+
+Two relinks in one image avoid all three, so that is what the check above relies on. On Windows, the entrypoint links with `--no-insert-timestamp`; otherwise MinGW writes the link time into the executable's header.
+
 ## Cutting a release (maintainers)
 
 1. On `main`, set the version in `fortressgd/core/version.py` and in `fortressgd/plugin/addons/fortressgd/plugin.cfg`. Merge it.

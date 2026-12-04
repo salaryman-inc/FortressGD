@@ -619,6 +619,15 @@ Manual / nightly:
 - Docker image built from this repo; pin base image digests.
 - `fortressgd doctor` warns if plugin files differ from the CLI package version.
 - Refuse to run `templates build` if `series` is empty or `git apply --check` fails.
+- Pin each Godot tag's upstream commit in `patches/<tag>/godot-commit` (#25). The entrypoint refuses a clone of the tag at any other commit. The build image inputs id (§18.4) covers the commit, and the test suite downloads upstream files by commit, not by tag. CI fails if an upstream tag no longer names the pinned commit (`tests/test_patches.py`) or if the series no longer applies.
+- **Reproducible relinks.** The same project (secret, `key_epoch`, `sign_packs`) relinked in the same build image gives a byte-identical template. Two Linux 4.6.2 relinks in one local image gave the same SHA-256. GCC's LTO and GNU ld's build id are deterministic, and the strip is too. MinGW ld writes the link time into the PE header by default, so the entrypoint links Windows with `-Wl,--no-insert-timestamp`. The e2e workflow relinks one Linux project twice and runs `cmp`, and checks that the Windows template's PE timestamp is 0 (`tests/pe_timestamp.py`).
+- `templates build` adds provenance to each cached template's manifest: `godot_commit`, `build_image` (for a release install, the pinned `@sha256:` reference) and `build_image_id` (Docker's content id). `docs/releasing.md` shows how someone with the secret rebuilds a template in that image and compares the two.
+- **Build images do not reproduce bit for bit.** Rebuilding one from the same inputs gives a different digest, for these reasons:
+  - `Dockerfile.templates` installs Ubuntu packages from the live archive. The base image is pinned by digest, and the image lists the versions it got in `/usr/share/fortressgd/fortressgd-toolchain.txt`. A dated snapshot.ubuntu.com would pin them, but in testing it served packages at about 45 kB/s, which is too slow for a release build.
+  - Layer file times, plus apt and dpkg logs and caches.
+  - SCons's `.sconsign.dblite`, which records build times.
+
+  A published image is verified by its digest and attestation, not by a rebuild. SCons comes from Ubuntu (4.5.2), not PyPI.
 - Treat `fortressgd/generator/` output as untrusted C to embed: headers only, no executable code snippets from the secret. §18 replaces this rule for generator v2 (0.2), with the constraints in §18.3.
 
 ---
@@ -772,7 +781,7 @@ Naming and cache: template names and the CI cache key gain the generator version
 - Prebuild compiles the tree against `common/fortressgd_gen_placeholder.cpp`, whose functions trap, so a template linked against it by mistake dies at startup. It records in `/work/godot/.fortressgd` what a relink must match (patchset, tag, platform, arch, defines, LTO mode, build-deps flags), then deletes the placeholder-linked binary.
 - Relink refuses the placeholder and any file the generator did not write, and checks that state against the request. It installs the project's `fortressgd_gen.cpp`, replays the prebuild's exact SCons arguments with no network, and fails unless SCons recompiled `core/fortressgd_gen.cpp`.
 - `sign_packs` reaches only `core/io/file_access_pack.cpp`, through `core/fortressgd_variant.h`, which the build writes per template. It is still a compile-time `#define`, but switching it recompiles that one file instead of the tree a global define would invalidate. Dialect on or off changes `file_access_pack.h`, which is included widely, so images are built with the dialect on and dialect-off templates are built from source.
-- Until the release workflow publishes images (step 4), `templates build` builds the image locally the first time, tagged `fortressgd-build:godot<tag>-<platform>-<inputs>`. `<inputs>` is the build image inputs id: 12 hex digits of SHA-256 over the Godot tag, platform, arch, template patchset, template image, `Dockerfile.build`, placeholder and LTO mode, so a stale local image is never reused. `--from-source` keeps the full compile in a fresh container.
+- Until the release workflow publishes images (step 4), `templates build` builds the image locally the first time, tagged `fortressgd-build:godot<tag>-<platform>-<inputs>`. `<inputs>` is the build image inputs id: 12 hex digits of SHA-256 over the Godot tag, its pinned upstream commit (§14), platform, arch, template patchset, template image, `Dockerfile.build`, placeholder and LTO mode, so a stale local image is never reused. `--from-source` keeps the full compile in a fresh container.
 - The template patchset id also covers the fixed common files every template compiles (`fortressgd_gen_api.h`, `fortressgd_gen_shim.h`, `fortressgd_gen_shim.cpp`). The shared editor's id does not.
 
 **Implementation (step 4).** See `docs/releasing.md`.

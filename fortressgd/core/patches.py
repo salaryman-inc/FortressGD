@@ -9,6 +9,9 @@ from fortressgd.core.errors import NEXT_TEMPLATES, ToolError
 from fortressgd.core.paths import patches_root
 
 SERIES_NAME = "series"
+# The upstream commit the tag names (40 hex digits, # comments allowed). Builds
+# refuse a clone of the tag at any other commit (#25).
+UPSTREAM_COMMIT_NAME = "godot-commit"
 # Per-tag recipe for the third-party libraries Godot's own CI links into its
 # templates (D3D12, ANGLE, AccessKit, ...). Hashed into the patchset id.
 BUILD_DEPS_NAME = "build-deps.sh"
@@ -29,6 +32,21 @@ def read_series(tag_dir: Path) -> list[str]:
         if stripped:
             names.append(stripped)
     return names
+
+
+def upstream_commit(tag_dir: Path) -> str:
+    """The pinned upstream Godot commit for a tag directory. Raises ToolError (exit 3)."""
+    path = Path(tag_dir) / UPSTREAM_COMMIT_NAME
+    lines = []
+    if path.is_file():
+        lines = [line.split("#", 1)[0].strip() for line in path.read_text(encoding="utf-8").splitlines()]
+    values = [line for line in lines if line]
+    if len(values) != 1 or len(values[0]) != 40 or any(c not in "0123456789abcdef" for c in values[0]):
+        raise ToolError(
+            "{0} must hold the 40-hex upstream Godot commit for the tag".format(path.as_posix()),
+            NEXT_TEMPLATES,
+        )
+    return values[0]
 
 
 def patch_files(tag_dir: Path) -> list[Path]:

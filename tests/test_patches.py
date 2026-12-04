@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -167,6 +169,36 @@ class PatchTests(unittest.TestCase):
                     self.assertNotRegex(code, r"('.',\s*){3}'.'", "character string in " + where)
                     for args in _stringified_macro_args(code):
                         self.assertNotRegex(args, r"(?i)fgd|fortress", "stringified condition in " + where)
+
+    def test_each_tag_pins_its_upstream_commit(self) -> None:
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.version import SUPPORTED_GODOT
+
+        for tag in SUPPORTED_GODOT:
+            with self.subTest(tag=tag):
+                self.assertRegex(upstream_commit(PKG / "patches" / tag), r"\A[0-9a-f]{40}\Z")
+
+    def test_upstream_tags_still_name_the_pinned_commits(self) -> None:
+        """A moved upstream tag fails CI instead of silently changing the engine (#25)."""
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.version import SUPPORTED_GODOT
+
+        for tag in SUPPORTED_GODOT:
+            ref = "refs/tags/{0}-stable".format(tag)
+            proc = subprocess.run(
+                ["git", "ls-remote", "https://github.com/godotengine/godot.git", ref, ref + "^{}"],
+                capture_output=True, text=True, timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = dict(line.split("\t")[::-1] for line in proc.stdout.splitlines() if "\t" in line)
+            got = rows.get(ref + "^{}", rows.get(ref))
+            with self.subTest(tag=tag):
+                self.assertEqual(got, upstream_commit(PKG / "patches" / tag))
+
+    def test_entrypoint_checks_the_pinned_commit(self) -> None:
+        entry = (PKG / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('"$PATCHES_DIR/godot-commit"', entry)
+        self.assertIn('[ "$GOT" = "$PIN" ] || err', entry)
 
     def test_apply_check_on_upstream_tag(self) -> None:
         log_lines = []

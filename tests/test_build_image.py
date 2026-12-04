@@ -309,6 +309,24 @@ class HostBuildImageTests(unittest.TestCase):
         self.assertEqual([c for c in second if c[0] == "build"], [])
         self.assertEqual(len(self._runs(second)), 1)
 
+    def test_manifest_records_the_commit_and_the_image(self) -> None:
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.secret import generate_secret_hex
+        from fortressgd.core.templates import docker_image, read_manifest
+
+        for kwargs in ({}, {"from_source": True}):
+            with self.subTest(**kwargs):
+                (run,) = self._runs(self._build(generate_secret_hex(), **kwargs))
+                (template,) = [p for p in (self.tmp / "cache").rglob("godot-*") if ".manifest." not in p.name]
+                manifest = read_manifest(template)
+                self.assertEqual(manifest["godot_commit"], upstream_commit(PKG / "patches" / "4.6.2"))
+                self.assertEqual(manifest["build_image"], run[-1])
+                if kwargs:
+                    self.assertEqual(manifest["build_image"], docker_image())
+                # The fake docker reports no image id, so none is recorded.
+                self.assertNotIn("build_image_id", manifest)
+                shutil.rmtree(self.tmp / "cache")
+
     def test_no_secret_reaches_docker(self) -> None:
         from fortressgd.core.secret import generate_secret_hex
 

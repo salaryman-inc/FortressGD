@@ -57,7 +57,8 @@ UPSTREAM_FILES = (
     "modules/gdscript/gdscript_vm.cpp",
 )
 
-UPSTREAM_RAW = "https://raw.githubusercontent.com/godotengine/godot/{tag}-stable/{path}"
+# At the pinned commit (fortressgd/patches/<tag>/godot-commit), as builds clone it.
+UPSTREAM_RAW = "https://raw.githubusercontent.com/godotengine/godot/{commit}/{path}"
 
 
 # raw.githubusercontent.com rate-limits unauthenticated clients, and CI starts
@@ -115,7 +116,9 @@ def download_upstream_file(tag: str, rel: str, dest: Path) -> None:
     """
     from urllib.request import urlopen
 
-    url = UPSTREAM_RAW.format(tag=tag, path=rel)
+    from fortressgd.core.patches import upstream_commit
+
+    url = UPSTREAM_RAW.format(commit=upstream_commit(PKG / "patches" / tag), path=rel)
     dest.parent.mkdir(parents=True, exist_ok=True)
     for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
         try:

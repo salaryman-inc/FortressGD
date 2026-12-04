@@ -21,6 +21,7 @@ from fortressgd.core.patches import (
     patchset_inputs,
     require_series,
     template_patchset_inputs,
+    upstream_commit,
 )
 from fortressgd.core.leakscan import format_leaks, redact, scan_paths, secret_needles
 from fortressgd.core.paths import default_cache_dir, docker_dir, images_lock_path, patches_root
@@ -367,7 +368,7 @@ def build_image_inputs_id(
 ) -> str:
     """12 hex digits naming everything a build image is built from (DESIGN.md §18.4).
 
-    It covers the Godot tag, the platform and arch, the template patchset, the
+    It covers the Godot tag and its pinned upstream commit, the platform and arch, the template patchset, the
     template image (Dockerfile.templates and the entrypoint), Dockerfile.build, the
     placeholder the tree is compiled against, and the LTO mode. A locally built image
     whose inputs changed gets a new name instead of being reused, and a release's
@@ -378,6 +379,7 @@ def build_image_inputs_id(
     digest = hashlib.sha256()
     for part in (
         tag.encode("utf-8"),
+        upstream_commit(patch_dir_for_tag(tag, root)).encode("ascii"),
         platform.encode("utf-8"),
         arch.encode("utf-8"),
         patchset.encode("utf-8"),
@@ -780,9 +782,36 @@ def build_templates(
                 )
             shutil.copy2(src_bin, dest_bin)
             shutil.copy2(src_man, dest_man)
+            _record_provenance(dest_man, tag_dir, build_image or docker_image())
             _assert_manifest_safe(dest_man, secrethash, require_signature, key_epoch)
             produced.append(dest_bin)
         return produced
+
+
+_IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _image_id(ref: str) -> str:
+    """Docker's content id (config digest) of a local image, or "" if it has none."""
+    run = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", ref], capture_output=True, text=True
+    )
+    value = (run.stdout or "").strip()
+    return value if run.returncode == 0 and _IMAGE_ID.match(value) else ""
+
+
+def _record_provenance(manifest: Path, tag_dir: Path, image: str) -> None:
+    """Add what a template was built from to its cached manifest (DESIGN.md §14):
+    the upstream Godot commit and the image the build ran in. A relink in the same
+    image with the same secret, epoch and options gives the same bytes, so
+    `templates build --image <build_image>` reproduces the template."""
+    data = json.loads(manifest.read_text(encoding="utf-8"))
+    data["godot_commit"] = upstream_commit(tag_dir)
+    data["build_image"] = image
+    image_id = _image_id(image)
+    if image_id:
+        data["build_image_id"] = image_id
+    write_manifest(manifest, data)
 
 
 def _run_build_container(
