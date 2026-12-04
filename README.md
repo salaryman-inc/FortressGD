@@ -45,6 +45,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Unmarked `call("name")` / `rpc("name")` / `set("prop")` **fail the export** — use Callables
 - Never rewrites scripts under `addons/`; names an addon mentions stay unmangled in your scripts
 - Leaves names alone that it cannot follow: members accessed on other objects, names in string literals, `@export` vars, and names used in scenes, resources and `project.godot`
+- With `[production].rewrite_scenes` (opt-in, CLI exports only) it also renames `@export` vars, editor-connected signals and methods, animation tracks and autoloads, and rewrites the `.tscn`, `.tres` and `project.godot` that use them for Godot's run. Names it cannot trace to a script (in strings, on engine nodes, in binary resources) stay. Export and `verify` check that no renamed name is left in a packed scene
 - `fortressgd mangle-report` lists every name left readable, the rule that kept it and the file that triggered it (no secret needed); `export` prints a one-line summary
 - Writes the source map (`*.fortressgd.map.json`) to `.fortressgd/maps/` in the project, never inside the pack or next to the artifact: the map reverses all mangling, and build folders get uploaded whole. `fortressgd init` suggests git-ignoring `.fortressgd/`, and `verify` fails if a map sits next to an artifact
 
@@ -354,6 +355,7 @@ mangle_scripts = true
 minify_shaders = false
 nameless_bytecode = false
 plain_strings = []
+rewrite_scenes = false
 sign_packs = false
 verify_on_export = true
 
@@ -388,6 +390,7 @@ cache_dir = "~/.cache/fortressgd"
 | `production.minify_shaders` | Pack `.gdshader` / `.gdshaderinc` without comments, indentation, blank lines or needless spaces. Line breaks, directives and names stay. Off by default. A shader with an unterminated `/*` fails the export. See DESIGN.md §9.1. |
 | `production.nameless_bytecode` | Omit stock `.gdc` debug name tables. |
 | `production.plain_strings` | With `encrypt_strings`: literals to leave as plain text, each matched against a literal's whole text. Default `[]`. |
+| `production.rewrite_scenes` | With `mangle_scripts`: also rename names that scenes, resources and `project.godot` reference where the reference leads to a game script (properties set on scripted nodes, `@export` vars, editor connections, animation tracks of a mixer in the scene, autoloads), and rewrite those files for Godot's run; they are restored afterwards. Off by default. CLI exports only: an editor export with it on aborts. A compressed binary `.scn` / `.res` fails the export. `export` and `verify` fail if a packed scene or resource still holds a renamed name (`verify` reads the export's source map, or `--map FILE`). See DESIGN.md §9.2. |
 | `production.sign_packs` | Ed25519 signature over the pack index. |
 | `production.key_epoch` | Integer, default `0`. Changes only the pack AES key (and the `encrypt_strings` key); the pack format, signing key and mangled names stay the same. Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. |
 | `production.verify_on_export` | Keep true (the default when absent). `export` then runs the same check as `fortressgd verify` on the artifact, or on the `<name>.pck` next to an executable without an embedded pack, and exits 2 on a leak. `.zip` exports are not supported yet. |
@@ -411,7 +414,7 @@ fortressgd secret generate | fortressgd secret status
 fortressgd templates build [--godot X.Y.Z] [--platform windows|linux]
 fortressgd templates list
 fortressgd export --preset NAME
-fortressgd verify PATH.pck|PATH.exe [--executable PATH]
+fortressgd verify PATH.pck|PATH.exe [--executable PATH] [--map FILE]
 fortressgd mangle-report [--json] [--all]
 ```
 
@@ -426,8 +429,8 @@ Every command accepts `--secret-file PATH`. `--platform` is repeatable (`--platf
 | `templates build` | Build `template_release` for `(godot, secret_hash, platform, key_epoch)`: relink in the release's pinned build image for a dialect template, or compile in Docker. `--from-source`, `--image REF`, `--editor`. |
 | `templates list` | Names of cached templates. |
 | `export` | Production export with derived AES key (and dialect/mangle/sign when enabled), then `verify` when `verify_on_export` is true, which also byte-scans the executable next to a separate `.pck`. |
-| `verify` | List packed paths and fail (exit 2) on leaked files, unencrypted scripts, shader comments, and bytes that must not ship: secret material, and on protected builds FortressGD fingerprints, KeyDot anchor strings and a stock pack header in a dialect build. `--executable PATH` byte-scans the game executable as well. Reports the file and offset, never a secret value. |
-| `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, `class_name`, `fortressgd:keep`) with the file responsible. Needs no secret. `--json` for the full report, `--all` for every name. |
+| `verify` | List packed paths and fail (exit 2) on leaked files, unencrypted scripts, shader comments, and bytes that must not ship: secret material, and on protected builds FortressGD fingerprints, KeyDot anchor strings and a stock pack header in a dialect build. `--executable PATH` byte-scans the game executable as well. With `rewrite_scenes`, fails on a renamed name left in a packed scene or resource; `--map FILE` names the source map when it is not the one export wrote for this artifact. Reports the file and offset, never a secret value. |
+| `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, `class_name`, `fortressgd:keep`) with the file responsible. With `rewrite_scenes` on, reports what that export renames. Needs no secret. `--json` for the full report, `--all` for every name. |
 | `verify` | List packed paths; fail on leaked excludes, shipped `.pdb` files or source maps next to the artifact, shaders that still contain comments, unencrypted bodies in an encrypted pack, leftover debug tables, or bad signatures. |
 
 Exit codes: `0` ok, `1` config/user error, `2` verify/policy failure, `3` tool or engine build failure. Errors print `error: …` and `Run: <next command>`.

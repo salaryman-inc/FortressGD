@@ -61,14 +61,28 @@ def _relpath(root: Path, path: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
-def analyze_project(root: Path) -> MangleReport:
-    """Classify every name the project's scripts declare: renamed, or kept and why."""
+def analyze_project(root: Path, *, rewrite_scenes: bool = False) -> MangleReport:
+    """Classify every name the project's scripts declare: renamed, or kept and why.
+
+    ``rewrite_scenes`` (#34): names that scenes and resources reference are kept
+    only where the rewrite cannot follow the reference, @export variables are
+    renamed, and autoload names are candidates too, as in ``fortressgd export``.
+    """
     root = Path(root)
     sources = {_relpath(root, p): p.read_text(encoding="utf-8") for p in iter_gdscript_files(root)}
     addons = {
         _relpath(root, p): p.read_text(encoding="utf-8") for p in iter_scan_only_gdscript_files(root)
     }
-    scenes = resource_reference_index(root)
+    extra: set[str] = set()
+    if rewrite_scenes:
+        from fortressgd.core.mangle import reserved_names
+        from fortressgd.core.scene_rewrite import plan_scene_rewrite, project_scripts
+
+        plan = plan_scene_rewrite(root, project_scripts(root))
+        scenes = {name: set(files) for name, files in plan.excluded.items()}
+        extra = set(plan.autoloads) - reserved_names()
+    else:
+        scenes = resource_reference_index(root)
     addon_index: dict[str, set[str]] = {}
     for rel, text in addons.items():
         names = {tok.value for tok in tokenize(text) if tok.kind == "ident"}
@@ -76,13 +90,13 @@ def analyze_project(root: Path) -> MangleReport:
         for name in names:
             addon_index.setdefault(name, set()).add(rel)
 
-    candidates: set[str] = set()
+    candidates: set[str] = set(extra)
     skipped: dict[str, dict[str, set[str]]] = {}
     foreign: dict[str, set[str]] = {}
     strings: dict[str, set[str]] = {}
     for rel, text in sorted(sources.items()):
         file_skipped: dict[str, set[str]] = {}
-        candidates |= collect_user_identifiers(text, file_skipped)
+        candidates |= collect_user_identifiers(text, file_skipped, include_exports=rewrite_scenes)
         for name, reasons in file_skipped.items():
             for reason in reasons:
                 skipped.setdefault(name, {}).setdefault(_SKIPPED_REASON[reason], set()).add(rel)

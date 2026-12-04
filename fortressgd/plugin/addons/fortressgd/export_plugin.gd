@@ -87,6 +87,14 @@ func _export_begin(features: PackedStringArray, is_debug: bool, path: String, fl
 		return
 	if cli_export:
 		return
+	if bool(production.get("rewrite_scenes", false)):
+		# The scene rewrite (#34) renames names in scenes and resources too, which
+		# only core/scene_rewrite.py does. Mangling scripts alone would leave the
+		# scenes pointing at the old names, so refuse rather than ship a broken game.
+		push_error("FortressGD: [production].rewrite_scenes needs a CLI export. Run: fortressgd export --preset <name>")
+		_mangle_abort = true
+		_mangle_enabled = false
+		return
 	var hex_secret := _load_secret_hex()
 	if hex_secret == "":
 		push_error("FortressGD: mangle_scripts is true but secret is missing. Run: fortressgd secret generate")

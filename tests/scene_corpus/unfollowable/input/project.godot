@@ -1,0 +1,12 @@
+; Engine configuration file.
+; References the scene rewrite cannot follow: every name here stays readable.
+config_version=5
+
+[application]
+
+config/name="Unfollowable"
+run/main_scene="res://main.tscn"
+
+[autoload]
+
+Scoreboard="*res://scoreboard.gd"

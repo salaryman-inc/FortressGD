@@ -6,7 +6,7 @@ from __future__ import annotations
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 from fortressgd.core.artifact_scan import ScanHit, format_hits, scan_bytes
 from fortressgd.core.config import key_epoch
@@ -77,6 +77,7 @@ def verify_artifact(
     executable: Path | None = None,
     encrypt_strings: bool = False,
     plain_strings: Sequence[str] = (),
+    renamed_names: Iterable[str] | None = None,
 ) -> VerifyResult:
     """
     List packed paths and report §6.3 leaks.
@@ -87,6 +88,8 @@ def verify_artifact(
     encrypt_strings: fail if a packed .gdc holds a String, StringName or NodePath
     constant as text (other than plain_strings), or an encrypted one that does not
     decrypt with the build's string key.
+    renamed_names (rewrite_scenes): fail if a packed scene, resource or
+    project.binary still holds one of these original names.
     sign_packs: require a valid Ed25519 signature over the pack index.
     executable: also byte-scan this file (the game executable) like the artifact.
 
@@ -194,6 +197,13 @@ def verify_artifact(
         )
         if problems:
             lines = ["string literals not encrypted in packed .gdc (encrypt_strings) in {0}".format(artifact.name)]
+            lines.extend("  " + line for line in problems)
+            raise VerifyError("\n".join(lines), NEXT_DOCTOR)
+
+    if renamed_names is not None:
+        problems = scene_name_problems(data, listing, body_key, renamed_names)
+        if problems:
+            lines = ["renamed names still in packed scenes or resources (rewrite_scenes) in {0}".format(artifact.name)]
             lines.extend("  " + line for line in problems)
             raise VerifyError("\n".join(lines), NEXT_DOCTOR)
 
@@ -425,6 +435,46 @@ def string_literal_problems(
     return problems
 
 
+def scene_name_problems(
+    data: bytes, listing: PackListing, aes_key: bytes | None, originals: Iterable[str]
+) -> list[str]:
+    """Packed scenes and resources (and project.binary) that still hold a name the
+    mangler renamed (rewrite_scenes, #34): "<path>: name, name"."""
+    from fortressgd.core.scene_rewrite import is_packed_resource, leaked_original_names
+
+    names = sorted(set(originals))
+    problems = []
+    if not names:
+        return problems
+    for item in listing.files:
+        if not is_packed_resource(item.path):
+            continue
+        body = _packed_body(data, listing, item, aes_key, "resource for rewrite_scenes")
+        leaked = leaked_original_names(item.path, body, names)
+        if leaked:
+            problems.append("{0}: {1}".format(item.path, ", ".join(leaked)))
+    return problems
+
+
+def find_source_map(project_root: Path, artifact: Path) -> Path | None:
+    """The source map export wrote for this artifact, or for the executable next to
+    a .pck (the preset's export path), when exactly one such map exists."""
+    from fortressgd.core.mangle import MAP_SUFFIX, source_map_path
+
+    direct = source_map_path(project_root, artifact)
+    if direct.is_file():
+        return direct
+    folder = direct.parent
+    if not folder.is_dir():
+        return None
+    stem = Path(artifact).stem
+    found = [
+        p for p in folder.iterdir()
+        if p.name.endswith(MAP_SUFFIX) and Path(p.name[: -len(MAP_SUFFIX)]).stem == stem
+    ]
+    return found[0] if len(found) == 1 else None
+
+
 def _filter_patterns(cfg: dict, key: str) -> list[str]:
     filters = cfg.get("filters") or {}
     values = filters.get(key) or []
@@ -440,20 +490,66 @@ def config_needs_secret(cfg: dict) -> bool:
         bool(production.get("dialect", False))
         or bool(production.get("sign_packs", False))
         or bool(production.get("encrypt_strings", False))
+        # The scene check decrypts packed scenes and resources.
+        or rewrite_scenes_on(cfg)
     )
 
 
+def rewrite_scenes_on(cfg: dict) -> bool:
+    production = cfg.get("production") or {}
+    return bool(production.get("rewrite_scenes", False)) and bool(production.get("mangle_scripts", False))
+
+
+def renamed_names_from_map(map_path: Path) -> list[str]:
+    import json
+
+    try:
+        data = json.loads(Path(map_path).read_text(encoding="utf-8"))
+        identifiers = data["identifiers"]
+        if not isinstance(identifiers, dict):
+            raise TypeError("identifiers is not an object")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise VerifyError("cannot read source map {0}: {1}".format(map_path, exc), NEXT_VERIFY) from exc
+    return sorted(str(name) for name in identifiers)
+
+
 def verify_with_config(
-    artifact: Path, cfg: dict, secret: bytes | None, *, executable: Path | None = None
+    artifact: Path,
+    cfg: dict,
+    secret: bytes | None,
+    *,
+    executable: Path | None = None,
+    identifier_map: dict[str, str] | None = None,
+    source_map: Path | None = None,
+    project_root: Path | None = None,
 ) -> VerifyResult:
     """
     Verify an artifact the way `.fortressgd.toml` asks. Shared by `fortressgd verify`
     and `fortressgd export` (verify_on_export) so the two cannot drift apart.
 
+    With rewrite_scenes the original names come from ``identifier_map`` (export),
+    else from ``source_map``, else from the map export wrote under
+    ``project_root/.fortressgd/maps/`` for this artifact.
+
     Raises the leak VerifyError from format_verify_leaks when excluded paths are packed
     or the byte scan finds something.
     """
     production = cfg.get("production") or {}
+    renamed: list[str] | None = None
+    if rewrite_scenes_on(cfg):
+        if identifier_map is not None:
+            renamed = sorted(identifier_map)
+        else:
+            map_path = source_map
+            if map_path is None:
+                map_path = find_source_map(project_root or Path.cwd(), Path(artifact))
+            if map_path is None:
+                raise VerifyError(
+                    "rewrite_scenes is on, but there is no source map for {0} under "
+                    ".fortressgd/maps/; export it with fortressgd export, or pass --map".format(Path(artifact).name),
+                    NEXT_VERIFY,
+                )
+            renamed = renamed_names_from_map(map_path)
     dialect = bool(production.get("dialect", False))
     godot_tag = None
     if cfg.get("godot"):
@@ -475,6 +571,7 @@ def verify_with_config(
         executable=executable,
         encrypt_strings=bool(production.get("encrypt_strings", False)),
         plain_strings=[s for s in production.get("plain_strings") or [] if isinstance(s, str)],
+        renamed_names=renamed,
     )
     if result.leaks or result.scan_hits:
         raise format_verify_leaks(result)

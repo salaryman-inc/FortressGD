@@ -278,12 +278,16 @@ def find_unsafe_calls(source: str, filename: str = "<gdscript>") -> list[UnsafeC
     return hits
 
 
-def collect_user_identifiers(source: str, skipped: dict[str, set[str]] | None = None) -> set[str]:
+def collect_user_identifiers(
+    source: str, skipped: dict[str, set[str]] | None = None, *, include_exports: bool = False
+) -> set[str]:
     """Names this script declares that the mangler may rename.
 
     When ``skipped`` is given, declared names left out are recorded there with
     the reason (``class_name``, ``@export``, ``fortressgd:keep``); engine and
-    lifecycle names are not recorded.
+    lifecycle names are not recorded. ``include_exports``: ``@export`` variables
+    are candidates too, because the scene rewrite (#34) renames their values in
+    scenes and resources.
     """
     tokens = tokenize(source)
     keep_same, keep_only, nonempty = _keep_maps(tokens)
@@ -321,7 +325,9 @@ def collect_user_identifiers(source: str, skipped: dict[str, set[str]] | None = 
                     tokens[j].line, keep_same, keep_only, nonempty
                 )
                 # Scenes store @export values under the property's original name.
-                exported = tok.value == "var" and _has_export_annotation(tokens, i)
+                exported = (
+                    not include_exports and tok.value == "var" and _has_export_annotation(tokens, i)
+                )
                 if name not in reserved and name not in class_names and not name_kept and not exported:
                     user.add(name)
                 elif skipped is not None and name not in reserved and name not in class_names:
@@ -412,12 +418,17 @@ def mangle_scripts(
     mangle_key: str,
     rename: bool = True,
     exclude: Iterable[str] = frozenset(),
+    include_exports: bool = False,
+    extra: Iterable[str] = frozenset(),
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Transform GDScript sources. ``files`` maps relative path → source text.
 
     Raises MangleError on unmarked ``call("…")`` / ``rpc("…")`` / ``set("…")``.
     When ``rename`` is false, identifiers are left unchanged (no strip either).
     ``exclude`` names are never renamed (e.g. collect_resource_reference_names).
+    ``include_exports`` and ``extra`` (names declared outside scripts, such as
+    autoloads) are for the scene rewrite (#34, core/scene_rewrite.py), which
+    renames those names in resources too.
     """
     if not rename:
         return dict(files), {}
@@ -428,9 +439,9 @@ def mangle_scripts(
     if hits:
         raise MangleError(_format_unsafe(hits))
 
-    user: set[str] = set()
+    user: set[str] = set(extra) - reserved_names()
     for source in files.values():
-        user |= collect_user_identifiers(source)
+        user |= collect_user_identifiers(source, include_exports=include_exports)
     # A name is renamed everywhere or nowhere. Drop every name that something
     # may reference in a way the rewrite cannot follow.
     user -= set(exclude)

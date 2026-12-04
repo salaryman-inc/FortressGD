@@ -1,6 +1,6 @@
 {
   "root": ["schema", "godot"],
-  "production": ["allow_dotnet_unprotected", "dialect", "encrypt_strings", "key_epoch", "mangle_scripts", "minify_shaders", "nameless_bytecode", "plain_strings", "sign_packs", "verify_on_export"],
+  "production": ["allow_dotnet_unprotected", "dialect", "encrypt_strings", "key_epoch", "mangle_scripts", "minify_shaders", "nameless_bytecode", "plain_strings", "rewrite_scenes", "sign_packs", "verify_on_export"],
   "filters": ["exclude", "include"],
   "platforms": ["build"],
   "templates": ["cache_dir"]

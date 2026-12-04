@@ -1,0 +1,1 @@
+cannot scan compressed binary resource level.scn for scene references; save it uncompressed or as text (.tscn/.tres), or turn off rewrite_scenes

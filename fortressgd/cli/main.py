@@ -85,6 +85,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="also scan the game executable for fingerprints, secret material, stock magics and anchor strings",
     )
+    ver.add_argument(
+        "--map",
+        default=None,
+        help="with rewrite_scenes: the export's source map (default: the one under .fortressgd/maps/)",
+    )
     ver.add_argument("--secret-file", default=argparse.SUPPRESS, help=secret_file_help)
 
     tmpl = sub.add_parser("templates", help="build or list FortressGD export templates")
@@ -151,8 +156,9 @@ def cmd_mangle_report(args: argparse.Namespace) -> int:
 
     root = require_godot_root(Path.cwd())
     cfg = _load_cwd_config()
-    mangle_on = bool(((cfg or {}).get("production") or {}).get("mangle_scripts", False))
-    report = analyze_project(root)
+    production = (cfg or {}).get("production") or {}
+    mangle_on = bool(production.get("mangle_scripts", False))
+    report = analyze_project(root, rewrite_scenes=bool(production.get("rewrite_scenes", False)))
     if args.json:
         sys.stdout.write(report.to_json())
     else:
@@ -219,7 +225,8 @@ def cmd_verify(args: argparse.Namespace) -> int:
         hex_secret = load_secret_hex(secret_file=secret_file, environ=os.environ, cwd=Path.cwd())
         secret = secret_bytes_from_hex(hex_secret)
     executable = Path(args.executable) if args.executable else None
-    result = verify_with_config(artifact, cfg, secret, executable=executable)
+    source_map = Path(args.map) if getattr(args, "map", None) else None
+    result = verify_with_config(artifact, cfg, secret, executable=executable, source_map=source_map)
     sys.stdout.write(format_verify_ok(result) + "\n")
     return 0
 

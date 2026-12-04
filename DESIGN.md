@@ -448,7 +448,7 @@ Behavior:
 - Process only files that would be packed as GDScript.
 - Strip comments, `assert`, `print_debug`, `breakpoint` (release).
 - Rename user identifiers: `"_f" + HMAC-SHA256(mangle_key, "fortressgd-mangle-v2|<name>|<attempt>")[:10]`, with `mangle_key = hex(HMAC-SHA256(secret, "fortressgd.mangle.key.v1"))`. The Python and GDScript manglers must agree; `tests/mangle_corpus` holds them to it. Never key the mangler with `secret_hash`: it is public (logs, cache keys, template names), and v1 did, so anyone with it could hash guessed names and reverse the renaming. The mangle key is secret material: `leakscan` and the Action's log masks cover it.
-- Never rename: Godot lifecycle methods, engine APIs, `class_name` entries that scenes reference unless the scene rewrite table is updated in the same pass.
+- Never rename: Godot lifecycle methods, engine APIs, `class_name` entries. A name a scene, resource or `project.godot` mentions stays readable, unless `rewrite_scenes` (§9.2) can follow the reference and rewrites the file in the same pass.
 - Emit the source map to `<project>/.fortressgd/maps/<export path relative to the project>.fortressgd.map.json` when mangling is on (an export outside the project goes to `_external/<file>-<sha256(path)[:8]>`). Never next to the artifact: the map reverses all mangling and build folders are uploaded whole. `.fortressgd/` gets a `.gdignore`; `init` suggests git-ignoring it; `verify` fails on a map next to the artifact.
 - If `call("name")` / `rpc("name")` / `set("prop")` string usage is detected and not marked with an explicit allow annotation, **fail export** with file:line. Do not silently ship a broken game.
 - The rewritten scripts are on disk only for Godot's run. `fortressgd export` checks every script and shader before it writes any file, writes them inside the block whose `finally` restores them, and puts back each file's original bytes (BOM and line ends included). The editor plugin does the same from `_export_end`, also when the export aborts after mangling. A file that cannot be written back is named in the error, never skipped silently.
@@ -470,6 +470,24 @@ Document in `docs/agent-rules.md` for AI coding agents:
 - No string `set`/`get` for user properties.
 
 With `nameless_bytecode` on (§8.4), packed bytecode drops the stock symbol and line tables, so stock decompilers lose names even without mangling. The names the engine needs move to the `FGDN` block, so a FortressGD-aware decompiler still reads them; only mangling removes names.
+
+### 9.2 Scene rewrite (#34)
+
+By default every identifier-shaped word in a `.tscn`, `.tres` or `project.godot` keeps its name everywhere, and `@export` variables are never renamed, since scenes set them by name. With `[production].rewrite_scenes = true` (it needs `mangle_scripts`; `core/scene_rewrite.py`) export renames those names too, and rewrites the text resources to match, wherever it can tell which script a reference lands on. A reference is followed only when it resolves to a game script that declares the name (its own members, or a parent script's through `extends`):
+
+- a property key on a `[node]`, `[resource]` or `[sub_resource]` whose script is known: its own `script = ExtResource(...)`, the root script of the scene it instances, or the script of a node inside an instance it overrides (`Player/Hitbox`), followed through inherited and nested scenes;
+- the names in a node's `node_paths=PackedStringArray(...)` (typed node exports);
+- a `[connection]`'s `signal` on the `from` node and `method` on the `to` node, both inside the scene;
+- an `Animation` sub-resource that a mixer in the same scene owns through an `AnimationLibrary`'s `_data`: a track path's first property (`NodePath("Player:max_health")`) and a method track's `"method": &"name"`, with the mixer's `root_node` resolved;
+- `[autoload]` keys in `project.godot`, which become rename candidates themselves, so `GameState.x()` in scripts and the autoload entry change together.
+
+Every other word stays readable: words inside strings (`text = "..."`, `NodePath("/root/...")`), property keys of nodes without a game script (engine properties), methods and signals on nodes outside the scene, tracks of an `Animation` saved as its own `.tres` (no mixer is known), built-in scripts (`GDScript` sub-resources), section tags of `project.godot` (they are part of `project.binary` keys), and the structural strings of Godot's binary scene format (`names`, `nodes`, `conns`…). Binary `.scn` / `.res` files are read uncompressed for every identifier-shaped word, all kept; a compressed one fails the export, since its references cannot be read. `addons/fortressgd/` is skipped. The rename map stays one global map: a name is renamed everywhere or nowhere.
+
+The rewritten resources are on disk only for Godot's run and are restored byte for byte with the scripts (a UTF-8 BOM is kept; a file that is not UTF-8 or does not parse fails the export before anything is written). After Godot exports, `fortressgd export` decrypts every packed scene, resource and `project.binary` and fails if one still holds a renamed original name: Godot packed a converted scene from a stale `.godot/` cache, or a reference was missed. This check runs whatever `verify_on_export` says, and `verify` repeats it (§10, 5e). `.zip` exports are refused, as for the other checks that read bodies.
+
+An editor export refuses `rewrite_scenes` and aborts with the CLI command to run instead: the plugin would have to rewrite the scenes before Godot loads them for export, which `EditorExportPlugin` gives no hook for. `mangle-report` reads the setting and reports what export would do. Node names are not renamed yet.
+
+`tests/scene_corpus` holds the rewrite's output for a project with each kind of followed reference and one with each kind that is not. CI's Godot job runs the corpus project before and after the rewrite and requires the same output.
 
 ### 9.1 Shader minifying (#32)
 
@@ -508,6 +526,7 @@ Checks:
    It reads only the bytes as shipped; encrypted bodies are not decrypted for it. Every pattern is at least 8 bytes, so ciphertext does not match by chance. One pass of a literal alternation takes about 7–8 s per GiB in CPython. `export` scans the pack it verifies, and the executable next to it when the pack is a separate file (an embedded pack's executable is the artifact, scanned whole). e2e passes `--executable` for every protected build it verifies, so each template the workflow builds is held to this.
 5c. `shader-source`: a packed `.gdshader` or `.gdshaderinc` whose text still has a `//` or `/* */` comment outside quotes (encrypted bodies are decrypted for this check). `[filters].include` exempts a path; `minify_shaders` (§9.1) removes the comments at export.
 5d. If `encrypt_strings`: fail if a packed `.gdc` holds a `String`, `StringName` or `NodePath` constant as text that `plain_strings` does not list, or an encrypted constant that does not decrypt and check with the build's string key (§8.4). The error gives counts per file, never a literal. Needs the secret.
+5e. If `rewrite_scenes` (§9.2): fail if a packed `.tscn`, `.tres`, `.scn`, `.res` or `project.binary` still holds an original name from the export's rename map. Binary resources count a name only inside a stored string, text resources only outside the format's own words; a compressed resource cannot be checked and fails. The map is the one export wrote for the artifact under `.fortressgd/maps/` (for a sibling `.pck`, the executable's), or `--map <file>`; verify fails without one. Needs the secret.
 6. Optional: run pinned KeyDot/GDRE binaries from `unpackers.lock.json` in a sandbox when `FORTRESSGD_UNPACKER_TESTS=1`. Failure of those tools to recover the project is a **pass**.
 
 Do not vendor unpacker binaries in the default clone. Document how CI obtains them.

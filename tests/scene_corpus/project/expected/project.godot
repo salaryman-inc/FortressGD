@@ -1,0 +1,17 @@
+; Engine configuration file.
+; The scene rewrite fixture (#34): an @export value set in a scene and in an
+; instanced scene override, typed node and resource exports, an editor-connected
+; signal (also from inside an instanced scene), animation value and method
+; tracks, and an autoload. tests/test_scene_rewrite.py runs it under Godot before
+; and after the rewrite and requires the same output.
+config_version=5
+
+[application]
+
+config/name="Scene rewrite fixture"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.6")
+
+[autoload]
+
+_f6104d072b3="*res://game_state.gd"

@@ -25,6 +25,7 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
             "minify_shaders",
             "nameless_bytecode",
             "plain_strings",
+            "rewrite_scenes",
             "sign_packs",
             "verify_on_export",
         }

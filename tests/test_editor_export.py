@@ -23,7 +23,7 @@ SCRIPT = (
 
 
 class EditorExportRestoreTests(_NeedsGodot, unittest.TestCase):
-    def _project(self, tmp: str, *, minify: bool) -> Path:
+    def _project(self, tmp: str, *, minify: bool, rewrite_scenes: bool = False) -> Path:
         project = Path(tmp) / "project"
         shutil.copytree(ROOT / "testdata" / "sample_project", project)
         self.assertEqual(run_fortressgd("init", cwd=project).returncode, 0)
@@ -33,6 +33,8 @@ class EditorExportRestoreTests(_NeedsGodot, unittest.TestCase):
         self.assertIn("mangle_scripts = true", text)
         if minify:
             text = text.replace("minify_shaders = false", "minify_shaders = true")
+        if rewrite_scenes:
+            text = text.replace("rewrite_scenes = false", "rewrite_scenes = true")
         toml.write_text(text, encoding="utf-8")
         (project / "export_presets.cfg").write_text(EDITOR_PRESETS, encoding="utf-8")
         (project / "player.gd").write_bytes(SCRIPT)
@@ -71,6 +73,17 @@ class EditorExportRestoreTests(_NeedsGodot, unittest.TestCase):
             (project / "broken.gdshader").write_text("shader_type canvas_item;\n/* never closed\n", encoding="utf-8")
             log = self._export(project)
             self.assertIn("cannot minify shader res://broken.gdshader", log)
+            self.assertFalse((project / "build" / "game.pck").exists(), log)
+            self.assertEqual((project / "player.gd").read_bytes(), SCRIPT)
+
+    def test_rewrite_scenes_is_refused(self) -> None:
+        # Only `fortressgd export` rewrites scenes (#34); mangling the scripts alone
+        # would leave scenes pointing at the old names.
+        self._godot()
+        with tempfile.TemporaryDirectory() as tmp:
+            project = self._project(tmp, minify=False, rewrite_scenes=True)
+            log = self._export(project)
+            self.assertIn("rewrite_scenes needs a CLI export", log)
             self.assertFalse((project / "build" / "game.pck").exists(), log)
             self.assertEqual((project / "player.gd").read_bytes(), SCRIPT)
 
