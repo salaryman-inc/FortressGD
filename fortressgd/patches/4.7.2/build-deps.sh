@@ -26,9 +26,12 @@ elif [ "$platform" = "macos" ]; then
     python3 misc/scripts/install_angle.py >&2
     # Godot's install_vulkan_sdk_macos.sh installs whatever LunarG SDK is newest
     # into $HOME, unpinned. Only MoltenVK's static library is linked, so fetch a
-    # pinned MoltenVK release and check its hash instead.
-    mvk_url="https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.2/MoltenVK-macos.tar"
-    mvk_sha256="f95765a6229cb7b915990a2890ce12ebe36a730b021545d3d52ae69ce4c4024e"
+    # pinned MoltenVK release and check its hash instead. 1.4.1 is the MoltenVK in
+    # the official 4.7.2 macOS build, and is built for macOS 11.0 like Godot's
+    # arm64 slice; 1.4.2 needs macOS 12.0, which would drop players stock Godot
+    # supports. For each tag, pin the MoltenVK its official build uses.
+    mvk_url="https://github.com/KhronosGroup/MoltenVK/releases/download/v1.4.1/MoltenVK-macos.tar"
+    mvk_sha256="5ea0c259df7ded9a275444820f09cced54d6e5a7c7a31d262de62a5cdb7e15cf"
     mvk_dir="$(pwd)/bin/build_deps/moltenvk"
     mkdir -p "$mvk_dir"
     curl -sSfL --retry 5 --retry-all-errors -o "$mvk_dir/MoltenVK-macos.tar" "$mvk_url" >&2
