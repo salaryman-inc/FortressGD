@@ -759,3 +759,56 @@ jobs:
             echo "error: an unpacker test was skipped" >&2
             exit 1
           fi
+
+  # The unpacker canary (.github/workflows/canary.yml, #37) runs the latest
+  # release of each unpacker against this run's packs. This job bundles them, and
+  # the project with its throwaway secret, into one artifact per Godot version,
+  # kept for 8 days so the weekly canary, or one started by hand, finds the last
+  # run's. It changes nothing else in this run.
+  canary-inputs:
+    name: Bundle the packs for the canary (Godot ${{ matrix.godot }})
+    needs: [export, dialect]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.6.2", "4.7.2"]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: project-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/project
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: protected-linux-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/protected
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dialect-pack-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/dialect
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: nameless-pack-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/nameless
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: strings-pack-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/strings
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: protected-windows-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/windows
+      - name: Check the bundle
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/canary"
+          for f in project/project.tar protected/game.pck dialect/game.pck nameless/game.pck strings/game.pck windows/game.exe windows/game.pck; do
+            test -s "$f" || { echo "error: the canary bundle has no $f" >&2; exit 1; }
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-inputs-${{ matrix.godot }}
+          path: ${{ runner.temp }}/canary/
+          if-no-files-found: error
+          retention-days: 8

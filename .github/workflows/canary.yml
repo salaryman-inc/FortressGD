@@ -1,0 +1,295 @@
+name: Unpacker canary
+
+# The pinned unpacker tests (e2e.yml) prove that known versions fail. This runs
+# the LATEST release of each unpacker in testdata/fixtures/unpackers.lock.json
+# against the newest e2e run's protected packs, and opens an issue when one gets
+# through (#37). Nothing here builds Godot: the packs, and the sample project
+# with the throwaway secret they were built with, come from the e2e run's
+# canary-inputs-<godot> artifacts. No repository secret is used.
+#
+# The jobs that run the downloaded tools hold no write permission and save no
+# cache. Only the report job, which runs no tool, may write issues.
+# tests/canary.py has the logic; docs/ci.md ("Unpacker canary") describes it.
+on:
+  schedule:
+    # Mondays, a few hours after e2e.yml's weekly run (17 4 * * 1).
+    - cron: "41 9 * * 1"
+  workflow_dispatch:
+    inputs:
+      force_positive:
+        description: "Point every protected-pack input at the vanilla export, so the canary issue opens (a test of the canary; the next clean run closes it)"
+        type: boolean
+        default: false
+      e2e_run_id:
+        description: "e2e run whose canary-inputs artifacts to use (empty: the newest on main)"
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: canary
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSIONS: "4.6.2,4.7.2"
+
+jobs:
+  # Runs no unpacker. Picks the e2e run, downloads and hashes the latest release
+  # of each tool, and exports the vanilla packs (the positive controls).
+  prepare:
+    name: Latest releases, e2e run and vanilla packs
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run_id: ${{ steps.inputs.outputs.run_id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Find the e2e run with the packs
+        id: inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.e2e_run_id }}
+        run: python -m tests.canary inputs --repo "$GITHUB_REPOSITORY" --godot "$GODOT_VERSIONS" --run-id "$RUN_ID"
+      - name: Download the latest release of each unpacker
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python -m tests.canary latest-lock --out "$RUNNER_TEMP/latest" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/lock" && cp "$RUNNER_TEMP/latest/unpackers.latest.json" "$RUNNER_TEMP/lock/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latest-unpackers
+          path: ${{ runner.temp }}/latest/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: latest-lock
+          path: ${{ runner.temp }}/lock/
+          if-no-files-found: error
+          retention-days: 30
+
+      # The positive control, as in e2e.yml's unpackers job: the sample project
+      # exported by the official editor with no FortressGD protection.
+      - name: Get the official Godot 4.6.2 editor
+        id: godot46
+        uses: ./.github/actions/godot-editor
+        with:
+          version: "4.6.2"
+      - name: Get the official Godot 4.7.2 editor
+        id: godot47
+        uses: ./.github/actions/godot-editor
+        with:
+          version: "4.7.2"
+      - name: Export the vanilla packs
+        env:
+          GODOT46: ${{ steps.godot46.outputs.path }}
+          GODOT47: ${{ steps.godot47.outputs.path }}
+        run: |
+          set -euo pipefail
+          for pair in "4.6.2 $GODOT46" "4.7.2 $GODOT47"; do
+            read -r version bin <<< "$pair"
+            proj="$RUNNER_TEMP/vanilla-project-$version"
+            cp -r testdata/sample_project "$proj"
+            cp testdata/e2e/export_presets.cfg "$proj/"
+            "$bin" --headless --path "$proj" --import
+            mkdir -p "$RUNNER_TEMP/vanilla"
+            "$bin" --headless --path "$proj" --export-pack Linux "$RUNNER_TEMP/vanilla/vanilla-$version.pck"
+            test -s "$RUNNER_TEMP/vanilla/vanilla-$version.pck"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vanilla-packs
+          path: ${{ runner.temp }}/vanilla/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Runs the downloaded GDRE Tools and GodotPCKExplorer. Read-only token, no cache.
+  linux:
+    name: Latest GDRE Tools and PCK Explorer (Godot ${{ matrix.godot }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.6.2", "4.7.2"]
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[fast]"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canary-inputs-${{ matrix.godot }}
+          path: ${{ runner.temp }}/inputs
+          run-id: ${{ needs.prepare.outputs.run_id }}
+          github-token: ${{ github.token }}
+      # Masking is defense in depth, as in actions/build-templates: nothing
+      # prints the secret, and run redacts it from what it records.
+      - name: Unpack the sample project and mask its keys
+        run: |
+          set -euo pipefail
+          tar -C "$(dirname "$PROJ")" -xf "$RUNNER_TEMP/inputs/project/project.tar"
+          python -m tests.canary mask --project "$PROJ"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: latest-unpackers
+          path: ${{ runner.temp }}/latest
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vanilla-packs
+          path: ${{ runner.temp }}/vanilla
+      - name: Run the latest GDRE Tools and PCK Explorer
+        env:
+          GODOT: ${{ matrix.godot }}
+          FORCE_POSITIVE: ${{ inputs.force_positive }}
+        run: |
+          set -euo pipefail
+          in="$RUNNER_TEMP/inputs"
+          export FORTRESSGD_VANILLA_PCK="$RUNNER_TEMP/vanilla/vanilla-$GODOT.pck"
+          export FORTRESSGD_UNPACKER_PROJECT="$PROJ"
+          if [ "$FORCE_POSITIVE" = "true" ]; then
+            # A forced positive: every protected-pack input is the vanilla export.
+            echo "::warning::force_positive: the protected-pack inputs are the vanilla export"
+            export FORTRESSGD_UNPACKER_FORCE_POSITIVE=1
+            export FORTRESSGD_PROTECTED_PCK="$FORTRESSGD_VANILLA_PCK"
+            export FORTRESSGD_DIALECT_PCK="$FORTRESSGD_VANILLA_PCK"
+            export FORTRESSGD_NAMELESS_PCK="$FORTRESSGD_VANILLA_PCK"
+            export FORTRESSGD_STRINGS_PCK="$FORTRESSGD_VANILLA_PCK"
+          else
+            export FORTRESSGD_PROTECTED_PCK="$in/protected/game.pck"
+            export FORTRESSGD_DIALECT_PCK="$in/dialect/game.pck"
+            export FORTRESSGD_NAMELESS_PCK="$in/nameless/game.pck"
+            export FORTRESSGD_STRINGS_PCK="$in/strings/game.pck"
+          fi
+          # Each test checks its asset against the sha256 prepare recorded.
+          python -m tests.canary run --lock "$RUNNER_TEMP/latest/unpackers.latest.json" --assets "$RUNNER_TEMP/latest" \
+            --tools "GDRE Tools,GodotPCKExplorer" --godot "$GODOT" --project "$PROJ" \
+            --out "$RUNNER_TEMP/results/linux-$GODOT.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-results-linux-${{ matrix.godot }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Runs the downloaded KeyDot against the protected Windows build. KeyDot has
+  # no vanilla control and is not forced. Read-only token, no cache.
+  keydot:
+    name: Latest KeyDot (Godot ${{ matrix.godot }})
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.6.2", "4.7.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: canary-inputs-${{ matrix.godot }}
+          path: ${{ runner.temp }}/inputs
+          run-id: ${{ needs.prepare.outputs.run_id }}
+          github-token: ${{ github.token }}
+      # The project is here only so run can redact its keys from KeyDot's output.
+      - name: Unpack the sample project and mask its keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -c "import sys, tarfile; tarfile.open(sys.argv[1]).extractall(sys.argv[2], filter='data')" \
+            "$RUNNER_TEMP/inputs/project/project.tar" "$RUNNER_TEMP/project"
+          python -m tests.canary mask --project "$RUNNER_TEMP/project/proj"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: latest-unpackers
+          path: ${{ runner.temp }}/latest
+      - name: Run the latest KeyDot
+        shell: bash
+        env:
+          GODOT: ${{ matrix.godot }}
+        run: |
+          set -euo pipefail
+          export FORTRESSGD_PROTECTED_EXE="$RUNNER_TEMP/inputs/windows/game.exe"
+          export FORTRESSGD_PROTECTED_PCK="$RUNNER_TEMP/inputs/windows/game.pck"
+          python -m tests.canary run --lock "$RUNNER_TEMP/latest/unpackers.latest.json" --assets "$RUNNER_TEMP/latest" \
+            --tools KeyDot --godot "$GODOT" --project "$RUNNER_TEMP/project/proj" \
+            --out "$RUNNER_TEMP/results/keydot-$GODOT.json"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: canary-results-keydot-${{ matrix.godot }}
+          path: ${{ runner.temp }}/results/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Runs no unpacker and reads the result files as untrusted data. The only job
+  # that may write issues. Fails unless every tool held on every pack, so the
+  # README badge is green only while the claim holds.
+  report:
+    name: Open, update or close the canary issues
+    needs: [prepare, linux, keydot]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: latest-lock
+          path: ${{ runner.temp }}/lock
+      # A job that crashed uploads nothing; report then finds its results missing.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          pattern: canary-results-*
+          path: ${{ runner.temp }}/results
+      - name: Report
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE_POSITIVE: ${{ inputs.force_positive }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/results"
+          forced=()
+          if [ "$FORCE_POSITIVE" = "true" ]; then forced=(--forced); fi
+          python -m tests.canary report --repo "$GITHUB_REPOSITORY" \
+            --lock "$RUNNER_TEMP/lock/unpackers.latest.json" --results "$RUNNER_TEMP/results" \
+            --godot "$GODOT_VERSIONS" --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --summary "$GITHUB_STEP_SUMMARY" "${forced[@]}"

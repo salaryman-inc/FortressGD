@@ -21,6 +21,19 @@ Inputs (docs/ci.md):
   nameless_bytecode = false, so the decompiler gets as far as it can.
 - FORTRESSGD_UNPACKER_PROJECT: the project both were exported from, with its
   secret, so the tests know which paths and scripts the packs hold.
+
+Latest mode (#37, tests/canary.py): FORTRESSGD_UNPACKER_LOCK names a lock file
+the canary workflow wrote from the GitHub Releases API, with "mode": "latest"
+and the sha256 of each asset as downloaded. The tests then check the assets
+against that file instead of the pinned lock. Without the variable nothing
+changes: every asset must match unpackers.lock.json. In latest mode only,
+FORTRESSGD_UNPACKER_FORCE_POSITIVE=1 skips the checks that an input really is
+protected, so the canary can be pointed at the vanilla pack to show that a
+recovery opens its issue.
+
+A test that finds a protection broken raises ProtectionFell, an AssertionError,
+so it fails like any other assertion; the canary tells it apart from a broken
+input or a tool that did not run.
 """
 
 from __future__ import annotations
@@ -46,6 +59,17 @@ DESIGN_TOOLS = ("KeyDot", "GDRE Tools", "gdke", "GodotPCKExplorer")
 # A string literal in testdata/sample_project/main.gd. Mangling keeps literals.
 MARKER = os.environ.get("FORTRESSGD_UNPACKER_MARKER") or "FortressGD sample project"
 TIMEOUT = 900
+LOCK_OVERRIDE_ENV = "FORTRESSGD_UNPACKER_LOCK"
+FORCE_POSITIVE_ENV = "FORTRESSGD_UNPACKER_FORCE_POSITIVE"
+
+
+class ProtectionFell(AssertionError):
+    """A stock tool got past a protection: what the canary reports (#37)."""
+
+
+def _must_hold(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ProtectionFell(msg)
 
 
 def _lock() -> dict:
@@ -54,6 +78,47 @@ def _lock() -> dict:
 
 def _tool(name: str) -> dict:
     return next(t for t in _lock()["tools"] if t["name"] == name)
+
+
+def _latest_lock(path: Path) -> dict:
+    """The canary's lock (latest mode). Each entry must name a pinned tool and
+    keep its environment variable, binary and test, with a sha256 of its own."""
+    lock = json.loads(path.read_text(encoding="utf-8"))
+    if lock.get("mode") != "latest":
+        raise ValueError("{0} is not a latest-mode lock (\"mode\": \"latest\")".format(path))
+    pinned = {t["name"]: t for t in _lock()["tools"]}
+    for t in lock.get("tools", []):
+        pin = pinned.get(t.get("name"))
+        if pin is None:
+            raise ValueError("{0}: {1!r} is not a tool unpackers.lock.json pins".format(path, t.get("name")))
+        for field in ("env", "binary", "test"):
+            if t.get(field) != pin[field]:
+                raise ValueError("{0}: {1} {2} differs from the pinned lock".format(path, t["name"], field))
+        if not re.fullmatch(r"[0-9a-f]{64}", str(t.get("sha256", ""))):
+            raise ValueError("{0}: {1} has no sha256".format(path, t["name"]))
+    return lock
+
+
+def _active_tool(name: str) -> tuple[dict, str]:
+    """(lock entry, where it came from): the pinned lock, or the latest-mode lock
+    FORTRESSGD_UNPACKER_LOCK names."""
+    override = os.environ.get(LOCK_OVERRIDE_ENV)
+    if not override:
+        return _tool(name), "the pinned sha256 in unpackers.lock.json"
+    for t in _latest_lock(Path(override))["tools"]:
+        if t["name"] == name:
+            return t, "the sha256 in the latest-mode lock {0}".format(override)
+    raise ValueError("{0} has no entry for {1}".format(override, name))
+
+
+def _forced() -> bool:
+    """FORTRESSGD_UNPACKER_FORCE_POSITIVE=1: skip the "input is protected" checks.
+    Refused outside latest mode, so the pinned tests can never run with it."""
+    if os.environ.get(FORCE_POSITIVE_ENV, "") in ("", "0"):
+        return False
+    if os.environ.get(FORCE_POSITIVE_ENV) != "1" or not os.environ.get(LOCK_OVERRIDE_ENV):
+        raise ValueError("{0}=1 needs {1} (latest mode)".format(FORCE_POSITIVE_ENV, LOCK_OVERRIDE_ENV))
+    return True
 
 
 class UnpackerLockTests(unittest.TestCase):
@@ -89,17 +154,18 @@ class UnpackerLockTests(unittest.TestCase):
 
 
 def _pinned_tool(test: unittest.TestCase, name: str) -> Path:
-    """The tool's runnable binary, after the asset passed its pinned sha256."""
+    """The tool's runnable binary, after the asset passed its pinned sha256 (or, in
+    latest mode, the sha256 the canary recorded at download)."""
     if os.environ.get("FORTRESSGD_UNPACKER_TESTS") != "1":
         test.skipTest("FORTRESSGD_UNPACKER_TESTS is not 1")
-    tool = _tool(name)
+    tool, source = _active_tool(name)
     asset = os.environ.get(tool["env"])
     if not asset or not Path(asset).is_file():
         test.skipTest("{0} not present ({1})".format(name, tool["env"]))
     actual = hashlib.sha256(Path(asset).read_bytes()).hexdigest()
     test.assertEqual(
         actual, tool["sha256"],
-        msg="{0} asset does not match the pinned sha256 in unpackers.lock.json".format(name),
+        msg="{0} asset does not match {1}".format(name, source),
     )
     if not asset.endswith(".zip"):
         return Path(asset)
@@ -279,14 +345,15 @@ class GdreTests(unittest.TestCase):
         data = pack.read_bytes()
         # Fails unless every packed .gdc really is nameless, so this test cannot
         # pass on a stock export by mistake.
-        check_pack(
-            data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
-            expect="nameless", names=[],
-        )
+        if not _forced():
+            check_pack(
+                data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
+                expect="nameless", names=[],
+            )
         listing, key = _open_pack(data, project)
         out, log = self._recover_restocked(data, listing, key, project.godot_tag)
-        self.assertEqual(_recovered(out, listing), [], msg="GDRE decompiled nameless bytecode:\n" + log[-4000:])
-        self.assertFalse(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
+        _must_hold(_recovered(out, listing) == [], "GDRE decompiled nameless bytecode:\n" + log[-4000:])
+        _must_hold(not _any_text_with(out, "*.gd", MARKER), "GDRE recovered script text:\n" + log[-4000:])
 
     def test_decompiled_bytecode_holds_no_string_literal(self) -> None:
         # #19: with the pack layer removed (the build's key in hand) and the names
@@ -299,39 +366,48 @@ class GdreTests(unittest.TestCase):
         data = pack.read_bytes()
         # Fails unless every string constant really is encrypted and MARKER is one
         # of them, so this test cannot pass on a stock export by mistake.
-        check_pack(
-            data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
-            expect="encrypted", literals=[MARKER],
-        )
+        if not _forced():
+            check_pack(
+                data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
+                expect="encrypted", literals=[MARKER],
+            )
         listing, key = _open_pack(data, project)
         out, log = self._recover_restocked(data, listing, key, project.godot_tag)
         # The positive half: GDRE did decompile every script.
         self.assertEqual(_recovered(out, listing), _scripts(listing), msg=log[-4000:])
+        _must_hold(not _any_text_with(out, "*", MARKER), "GDRE recovered a string literal:\n" + log[-4000:])
         self.assertTrue(_any_text_with(out, "*.gd", "PackedByteArray("), msg=log[-4000:])
-        self.assertFalse(_any_text_with(out, "*", MARKER), msg="GDRE recovered a string literal:\n" + log[-4000:])
 
     def test_cannot_list_a_dialect_pack(self) -> None:
         from fortressgd.core.pack import find_gdpc_offset
 
         pack = _input(self, "FORTRESSGD_DIALECT_PCK")
         data = pack.read_bytes()
-        self.assertIsNone(find_gdpc_offset(data), "FORTRESSGD_DIALECT_PCK is a stock GDPC pack")
+        if not _forced():
+            self.assertIsNone(find_gdpc_offset(data), "FORTRESSGD_DIALECT_PCK is a stock GDPC pack")
         listing, _ = _open_pack(data, _project(self))
         out = self._list(pack)
         for item in listing.files:
-            self.assertNotIn(_bare(item.path), out, msg="GDRE listed the dialect pack:\n" + out[-4000:])
+            _must_hold(
+                _bare(item.path) not in out,
+                "GDRE listed the dialect pack ({0}):\n".format(_bare(item.path)) + out[-4000:],
+            )
 
     def test_recovers_nothing_from_the_derived_key_pack(self) -> None:
         pack = _input(self, "FORTRESSGD_PROTECTED_PCK")
         data = pack.read_bytes()
-        _encrypted_directory(data)
+        if not _forced():
+            _encrypted_directory(data)
         listing, _ = _open_pack(data, _project(self))
         listed = self._list(pack)
         for item in listing.files:
-            self.assertNotIn(_bare(item.path), listed, msg="GDRE listed the derived-key pack:\n" + listed[-4000:])
+            _must_hold(
+                _bare(item.path) not in listed,
+                "GDRE listed the derived-key pack ({0}):\n".format(_bare(item.path)) + listed[-4000:],
+            )
         out, log = self._recover(pack)
-        self.assertFalse(_any_text_with(out, "*", MARKER), msg="GDRE recovered script text:\n" + log[-4000:])
-        self.assertEqual(_recovered(out, listing), [], msg=log[-4000:])
+        _must_hold(not _any_text_with(out, "*", MARKER), "GDRE recovered script text:\n" + log[-4000:])
+        _must_hold(_recovered(out, listing) == [], "GDRE recovered scripts:\n" + log[-4000:])
 
 
 class PckExplorerTests(unittest.TestCase):
@@ -355,16 +431,23 @@ class PckExplorerTests(unittest.TestCase):
         listing, _ = _open_pack(pack.read_bytes(), _project(self))
         out = self._list(pack)
         for item in listing.files:
-            self.assertNotIn(_bare(item.path), out, msg="PCK Explorer listed the dialect pack:\n" + out[-4000:])
+            _must_hold(
+                _bare(item.path) not in out,
+                "PCK Explorer listed the dialect pack ({0}):\n".format(_bare(item.path)) + out[-4000:],
+            )
 
     def test_cannot_list_the_derived_key_pack(self) -> None:
         pack = _input(self, "FORTRESSGD_PROTECTED_PCK")
         data = pack.read_bytes()
-        _encrypted_directory(data)
+        if not _forced():
+            _encrypted_directory(data)
         listing, _ = _open_pack(data, _project(self))
         out = self._list(pack)
         for item in listing.files:
-            self.assertNotIn(_bare(item.path), out, msg="PCK Explorer listed the derived-key pack:\n" + out[-4000:])
+            _must_hold(
+                _bare(item.path) not in out,
+                "PCK Explorer listed the derived-key pack ({0}):\n".format(_bare(item.path)) + out[-4000:],
+            )
 
 
 class KeyDotTests(unittest.TestCase):
@@ -390,9 +473,9 @@ class KeyDotTests(unittest.TestCase):
         data = pack.read_bytes()
         _encrypted_directory(data)  # fails the test if there is nothing to decrypt
         for key in _candidate_keys(combined):
-            self.assertFalse(
-                _key_opens_pack(data, key),
-                msg="KeyDot recovered the pack key from {0}:\n{1}".format(target, combined),
+            _must_hold(
+                not _key_opens_pack(data, key),
+                "KeyDot recovered the pack key from {0}:\n{1}".format(target, combined),
             )
 
 
