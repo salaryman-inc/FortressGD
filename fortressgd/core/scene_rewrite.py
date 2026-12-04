@@ -943,39 +943,34 @@ def _bare(path: str) -> str:
 
 def _rsrc_leaks(data: bytes, names: list[str]) -> list[str]:
     """The names that occur as a whole identifier inside a length-prefixed,
-    NUL-terminated string of a binary resource (save_unicode_string). One regex
-    pass over the data; each hit is checked against the u32 length before it."""
+    NUL-terminated string of a binary resource (save_unicode_string). One pass
+    over every identifier-shaped word; only words in ``names`` are checked
+    against the u32 length before their string."""
     wanted = {n.encode("ascii") for n in names if n.isascii()}
-    if not wanted:
-        return []
-
-    def compile_for(words: set[bytes]) -> re.Pattern[bytes]:
-        alternation = b"|".join(re.escape(w) for w in sorted(words, key=len, reverse=True))
-        return re.compile(rb"(?<![A-Za-z0-9_])(?:" + alternation + rb")(?![A-Za-z0-9_])")
-
-    pattern = compile_for(wanted)
     found: set[bytes] = set()
-    pos = 0
-    while True:
-        m = pattern.search(data, pos)
-        if m is None:
-            break
-        pos = m.start() + 1
+    for m in _WORD_BYTES.finditer(data):
         word = m.group(0)
+        if word not in wanted or word in found:
+            continue
+        if m.start() > 0 and data[m.start() - 1] in _DIGITS:
+            continue  # the tail of a longer token (9abc), not a whole identifier
         nul = data.find(b"\0", m.end())
         if nul < 0:
             break
         # The string holds no NUL, so it starts just after the last NUL before the
-        # hit, or a few bytes later when the length's high bytes are not zero.
+        # word, or up to 3 bytes later when the length's high bytes are not zero.
+        # A string of 16 MiB or more (no zero byte in its length) is not found.
         prev = data.rfind(b"\0", 0, m.start())
         for s in range(prev + 1, min(prev + 5, m.start() + 1)):
             if s >= 4 and (struct.unpack_from("<I", data, s - 4)[0] & 0x7FFFFFFF) == nul - s + 1:
                 found.add(word)
-                if found == wanted:
-                    return sorted(w.decode("ascii") for w in found)
-                pattern = compile_for(wanted - found)
                 break
+        if found == wanted:
+            break
     return sorted(w.decode("ascii") for w in found)
+
+
+_DIGITS = frozenset(b"0123456789")
 
 
 def _is_word_byte(b: int) -> bool:

@@ -45,7 +45,8 @@ PROJECT = CORPUS / "project" / "input"
 class CorpusTests(unittest.TestCase):
     def test_corpus_has_cases(self) -> None:
         names = {case.name for case in iter_cases()}
-        self.assertGreaterEqual(names, {"project", "godot46_saved", "unfollowable", "binary_resource", "compressed_binary"})
+        self.assertGreaterEqual(names, {"project", "godot46_saved", "unfollowable", "engine_names", "global_names",
+                                        "autoload_node_path", "binary_resource", "compressed_binary"})
 
     def test_rewrite_matches_corpus(self) -> None:
         for case in iter_cases():
@@ -476,6 +477,15 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(seen, {}, "Godot must not run")
             self.assertEqual(self._snapshot(root), before)
 
+    def test_a_gdextension_is_warned_about(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "terrain.gdextension").write_text("[configuration]\n", encoding="utf-8")
+            proc, _seen = self._export(root)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("GDExtension classes are not in the mangler's reserved engine names (bin/terrain.gdextension)", proc.stdout + proc.stderr)
+
     def test_rewrite_scenes_needs_mangle_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp, mangle=False)
@@ -533,7 +543,8 @@ class EngineMemberTests(unittest.TestCase):
         from fortressgd.core.mangle import reserved_names
 
         reserved = reserved_names()
-        for name in ("velocity", "text", "position", "play", "body_entered", "NOTIFICATION_READY"):
+        for name in ("velocity", "text", "position", "play", "body_entered", "NOTIFICATION_READY",
+                     "OK", "smoothstep", "KEY_A", "Label", "ProjectSettings"):
             self.assertIn(name, reserved)
 
     def test_the_editor_mangler_reads_them_and_fails_closed(self) -> None:

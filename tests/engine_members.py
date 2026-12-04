@@ -1,10 +1,13 @@
-"""Engine member names the mangler never renames (fortressgd/plugin/addons/fortressgd/engine_members.json).
+"""Engine names the mangler never renames (fortressgd/plugin/addons/fortressgd/engine_members.json).
 
 A script refers to the members of the engine class it extends by bare name
-(`velocity`, `text`, `play()`). The mangler renames one global map, so a user
-declaration with the same name in any other script would rename those bare uses
-too and break the script. Every method, property, signal, constant and enum value
-of every engine class is therefore reserved, for each supported Godot version.
+(`velocity`, `text`, `play()`), and to global scope by bare name (`OK`,
+`smoothstep()`, `KEY_A`, `Label`, `ProjectSettings`). The mangler renames one
+global map, so a user declaration with the same name in any other script would
+rename those bare uses too and break the script. Every method, property, signal,
+constant and enum value of every engine class, every global function, constant,
+enum value and singleton, and every class name is therefore reserved, for each
+supported Godot version.
 
 Add a Godot version's names (the list only grows) and review the diff:
 
@@ -36,6 +39,12 @@ ENGINE_MEMBERS = ROOT / "fortressgd" / "plugin" / "addons" / "fortressgd" / "eng
 
 def api_member_names(extension_api: dict) -> set[str]:
     names: set[str] = set()
+    for key in ("global_constants", "utility_functions", "singletons", "classes", "builtin_classes", "native_structures"):
+        for item in extension_api.get(key) or []:
+            names.add(item["name"])
+    for enum in extension_api.get("global_enums") or []:
+        for value in enum.get("values") or []:
+            names.add(value["name"])
     for cls in extension_api.get("classes", []):
         for key in ("methods", "properties", "signals", "constants"):
             for member in cls.get(key) or []:
@@ -60,15 +69,21 @@ _BUILTIN_TYPES = frozenset({
 
 
 def doc_member_names(source: Path) -> set[str]:
-    """Member names from a Godot source tree's class reference XML. Object's
-    members are kept (every class has them); global scope pages are skipped."""
+    """Names from a Godot source tree's class reference XML: every class name, the
+    members of every class (Object's too; not those of Variant types), and the
+    global scope pages (@GlobalScope, @GDScript)."""
     names: set[str] = set()
     files = list(source.glob("doc/classes/*.xml"))
     files += list(source.glob("modules/*/doc_classes/*.xml")) + list(source.glob("platform/*/doc_classes/*.xml"))
+    # @GDScript's page lives with the GDScript module.
+    files += list(source.glob("modules/gdscript/doc_classes/*.xml"))
+    files = sorted(set(files))
     for path in files:
         root = ET.parse(path).getroot()
         cls = root.get("name", "")
-        if cls.startswith("@") or (cls in _BUILTIN_TYPES and cls != "Object"):
+        if _IDENT.match(cls):
+            names.add(cls)
+        if cls in _BUILTIN_TYPES and cls != "Object":
             continue
         for tag in ("methods/method", "members/member", "signals/signal", "constants/constant"):
             for element in root.findall(tag):

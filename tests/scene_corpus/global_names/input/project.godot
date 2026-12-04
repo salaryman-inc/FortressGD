@@ -1,0 +1,7 @@
+; Engine configuration file.
+; A script declares names that are also global (OK, smoothstep): another
+; script's bare uses of the global ones must keep working.
+config_version=5
+
+[application]
+run/main_scene="res://main.tscn"

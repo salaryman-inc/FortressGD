@@ -743,6 +743,18 @@ def export_preset(
                 "cannot scan binary resource {0} for mangled names".format(rel)
                 for rel in binary_resource_paths(root)
             )
+        extensions = sorted(
+            p.resolve().relative_to(root).as_posix()
+            for p in root.rglob("*.gdextension")
+            if ".godot" not in p.relative_to(root).parts
+        )
+        if extensions:
+            warnings.append(
+                "GDExtension classes are not in the mangler's reserved engine names ({0}): a "
+                "name your scripts declare that is also a member of an extension class is renamed "
+                "everywhere, bare uses of that member included; mark such names "
+                "## fortressgd:keep".format(", ".join(extensions))
+            )
         for rel, text in mangled_sources.items():
             if text != sources[rel]:
                 rewrites[root / rel] = (raw_sources[rel], text.encode("utf-8"))
