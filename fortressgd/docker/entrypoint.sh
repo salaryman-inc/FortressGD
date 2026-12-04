@@ -342,9 +342,10 @@ run_scons() {
         # launcher that sorts first. The template is the engine binary next to it.
         BIN="$(ls -1 bin/godot.windows.template_release*.exe 2>/dev/null | grep -v '\.console\.exe$' | head -n 1 || true)"
     elif [ "$FGD_PLATFORM" = "macos" ]; then
-        # Prototype (#90): runs natively on a macOS host with Xcode, not in a build
-        # image (Apple's SDK cannot be redistributed). One arch per run; lipo merges
-        # the x86_64 and arm64 templates afterwards, as Godot's own release does.
+        # Runs natively on a Mac with Xcode, never in a container: Apple's SDK cannot
+        # be redistributed, so there is no macOS build image (DESIGN.md §18.9). One
+        # arch per run; core/macos.py merges x86_64 and arm64 with lipo afterwards,
+        # as Godot's own release does.
         # shellcheck disable=SC2086
         { scons platform=macos target=template_release production=yes debug_symbols=no arch="$FGD_ARCH" \
             $LTO_ARGS $DEPS_FLAGS cppdefines="$FGD_DEFINES" -j"$JOBS" 2>&1 || echo "FGD_SCONS_FAILED"; } | tee "$SCONS_LOG"

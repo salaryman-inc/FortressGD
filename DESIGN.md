@@ -34,7 +34,7 @@ Promise to print in the README, unchanged:
 - A maintained `our-org/godot` fork.
 - Code virtualization / VMProtect-class packers.
 - Kernel anti-cheat, always-online license servers, store DRM.
-- macOS / Android / iOS / Web template dialects in v1 (may export vanilla; must not claim protection).
+- Android / iOS / Web template dialects (may export vanilla; must not claim protection). macOS was added in §18.9.
 - Claiming cryptographic secrecy for assets that the process must decrypt to run.
 - Replacing GDScript with a new language.
 - Automatic support for every Godot minor the day it ships.
@@ -104,10 +104,10 @@ Single command: `fortressgd`.
 
 ```
 fortressgd init
-fortressgd templates build [--godot X.Y.Z] [--platform windows|linux] [--secret-file PATH]
+fortressgd templates build [--godot X.Y.Z] [--platform windows|linux|macos] [--secret-file PATH]
 fortressgd templates list
 fortressgd export --preset NAME
-fortressgd verify PATH.pck|PATH.exe
+fortressgd verify PATH.pck|PATH.exe|PATH.zip|PATH.app
 fortressgd secret generate | fortressgd secret status
 fortressgd doctor
 ```
@@ -120,7 +120,8 @@ Exit codes: `0` ok, `1` user/config error, `2` verify/policy failure, `3` tool/e
 
 Inputs: `godot_version`, `platforms`, `secret` (from Actions secret).  
 Outputs: template artifacts named per §7.  
-Must cache by `godot_version + patchset_id + secret_hash + platform`.
+Must cache by `godot_version + patchset_id + secret_hash + platform`.  
+`macos` needs a macOS runner; the Action also caches its build trees (§18.9).
 
 ---
 
@@ -339,6 +340,12 @@ godot-4.6.2-template_release-windows-x86_64-fgd3a1c0b9d2e4f-9f3c1a77b0e2d145-sig
 
 The `-sig` variant is built when `[production].sign_packs = true` and refuses packs without a valid index signature (§8.4). The two variants never share a cache entry.
 
+A macOS template is one universal binary (x86_64 and arm64) packaged as Godot's `macos.zip`, so its arch is `universal` and its name ends in `.zip` (§18.9):
+
+```
+godot-4.7.2-template_release-macos-universal-fgd3a1c0b9d2e4f-9f3c1a77b0e2d145-g6.zip
+```
+
 The shared export editor (§8.3) has no secret hash, epoch or `-sig` part, because it holds nothing project-specific:
 
 ```
@@ -370,6 +377,8 @@ Docker image `Dockerfile.templates`:
 ```
 
 Do not put the raw secret or `aes_key` in the manifest.
+
+macOS templates are not built in Docker: Apple's SDK cannot be redistributed, so they are built natively on a Mac (§18.9).
 
 ### 7.3 Cache
 
@@ -413,6 +422,8 @@ Export packer: the CLI drives the **shared FortressGD export editor** with `--ex
 - With `nameless_bytecode = true` it also passes `FORTRESSGD_NAMELESS=1` (§8.4). Unset, empty or `0`, the editor writes stock bytecode; anything else, it exits with status 2 at startup.
 - With `encrypt_strings = true` it also passes `FORTRESSGD_STRINGS=1:<string key, 64 lowercase hex>[:<UTF-8 hex>,<UTF-8 hex>...]` (§8.4): the build's string key, then each `plain_strings` entry. Unset or empty, the editor writes string constants as text; malformed, it exits with status 2 at startup.
 - The CLI looks for the editor in `FORTRESSGD_EDITOR`, then the cache (on Linux hosts), then the usual Godot lookup, which still finds a patched editor a user built for one project. It fails the export if the pack it gets back is not in the project's dialect, so an official editor cannot produce a stock pack for a dialect template. With `nameless_bytecode = true` it also fails the export, whatever `verify_on_export` says, if any packed `.gdc` still has the stock tables. With `encrypt_strings = true` it fails the export the same way if any packed `.gdc` holds a string constant as text that `plain_strings` does not list, or an encrypted one that does not decrypt with the build's string key. That is what an official editor, or a shared editor built before #19, gives back. The error gives counts, never a literal.
+
+A macOS preset is exported with `--export-release` instead, also with the dialect: Godot's macOS exporter writes the app bundle and calls the same `save_pack`, so the dialect, nameless and string hooks apply as with `--export-pack` (§18.9).
 
 Do not reimplement the full Godot packer in Python in v1.
 
@@ -530,6 +541,8 @@ Checks:
 5d. If `encrypt_strings`: fail if a packed `.gdc` holds a `String`, `StringName` or `NodePath` constant as text that `plain_strings` does not list, or an encrypted constant that does not decrypt and check with the build's string key (§8.4). The error gives counts per file, never a literal. Needs the secret.
 5e. If `rewrite_scenes` (§9.2): fail if a packed `.tscn`, `.tres`, `.scn`, `.res` or `project.binary` outside `.godot/imported/` still holds an original name from the export's rename map. Binary resources count a name only inside a stored string, text resources only outside the format's own words; a compressed resource cannot be checked and fails. The map is the one export wrote for the artifact under `.fortressgd/maps/` (for a sibling `.pck`, the executable's), or `--map <file>`; verify fails without one. Needs the secret.
 6. Optional: run pinned KeyDot/GDRE binaries from `unpackers.lock.json` in a sandbox when `FORTRESSGD_UNPACKER_TESTS=1`. Failure of those tools to recover the project is a **pass**.
+
+A macOS export (a `.zip` holding `<Name>.app`, or the `.app` folder) is verified through its bundle: checks 1–5e run on `Contents/Resources/<Name>.pck`, and 5b also scans the executable `Info.plist` names in `Contents/MacOS/` (§18.9).
 
 Do not vendor unpacker binaries in the default clone. Document how CI obtains them.
 
@@ -848,3 +861,26 @@ Each step is a separate PR with its own tests:
 3. Build images with a precompiled tree, plus the relink path and the LTO measurement (§18.4). Done.
 4. Release workflow: tag ruleset, image publishing, provenance, and digest pinning in the CLI. Done; the ruleset is applied.
 5. Cross-build e2e and docs: README, `THREAT_MODEL.md` (removing "planned"), `docs/ci.md`. Done.
+
+### 18.9 macOS templates (#90)
+
+macOS templates are built and protected like the Linux and Windows ones, with two differences: they are compiled on a Mac, not in a build image, and the game ships as an app bundle.
+
+**Build** (`fortressgd/core/macos.py`). Apple's SDK may not be redistributed, so there is no macOS build image and no published one. `templates build --platform macos` runs on a Mac with Xcode or its command line tools, and the SCons Godot's release uses (`pip install "fortressgd[macos]"` installs 4.10.1). It refuses another host before any Docker build starts. When `platforms.build` lists `macos` and the host is not a Mac, `templates build` without `--platform` skips it with a note. `--image` and `FORTRESSGD_SKIP_SCONS` do not apply.
+
+- It runs the same `entrypoint.sh` natively, once per arch (x86_64, arm64), as Godot's release does. `build-deps.sh` installs ANGLE with Godot's script, and MoltenVK from a pinned release checked by sha256 (1.4.1 for 4.7.2, the version the official 4.7.2 build links). Godot's own script installs the newest LunarG SDK, unpinned; MoltenVK 1.4.2 needs macOS 12.0, which would drop players stock Godot supports. Godot's minimums apply: macOS 10.13 for x86_64 and 11.0 for arm64.
+- **Build trees.** Each arch gets a build tree under `<cache_dir>/build-trees/godot<tag>-macos-<arch>-<inputs>`, compiled once against the placeholder (`FGD_MODE=prebuild`, as in a build image, §18.4). A template then recompiles `fortressgd_gen.cpp` and relinks in it (`FGD_MODE=relink`), which takes about 20 s per arch on a hosted runner, against about 15 minutes for the compile. `<inputs>` is 12 hex digits of SHA-256 over the tag, its pinned commit, the arch, the template patchset, `entrypoint.sh`, the placeholder and the toolchain (SDK version and build, clang version, SCons version), so a new Xcode or patch gets a new tree. A lock file per tree keeps two builds out of one tree, and a tree counts only once `.fortressgd/ready` is written after its prebuild.
+- **The tree outlives the build.** A container's copy of the project's generated code goes with the container; a tree's does not. After every relink, whether it succeeded or not, `scrub_tree` puts the placeholder back and deletes the generated file's objects, the core archive that holds them and the linked binaries. The next relink rebuilds those. The `build-templates` Action scans the trees with `leakscan` before its cache saves them, and e2e checks them after relinks for two projects.
+- **Packaging.** The two arches are merged with `lipo -create`, signed ad hoc (`codesign --sign -`), and written as Godot's `macos.zip`: Godot's `misc/dist/macos_template.app` skeleton plus `Contents/MacOS/godot_macos_release.universal`. Entries are sorted, with fixed times and modes, so two relinks of one project in the same trees give the same bytes (§14; e2e checks it). The manifest records `arch: universal`, `archs`, the toolchain, `build_mode` and the trees' inputs ids, and the template, zip and manifest are scanned for secret material before they are cached.
+- `--from-source`, and `dialect = false`, compile both arches in temporary trees instead.
+
+**Export** (`fortressgd/core/macos_bundle.py`). A macOS preset (`platform="macOS"`) is exported by the same editor as the other platforms, on any host:
+
+- With `--export-release`, also with the dialect (§8.3). The export path must end in `.zip` or `.app`; `.dmg` and `.pkg` need a Mac's tools, so they are made from the checked app afterwards. `binary_format/architecture` must be `universal`, the only binary the template holds.
+- The checks of §8.3 and §8.4, signing and verify run on the pack in `Contents/Resources/`, taken from the zip into a temporary folder and, once signed, written back with every other entry as it was.
+- `sign_packs` changes the pack after Godot's run, which would break the app's code signature. So with `sign_packs`, the export sets `codesign/codesign = 0` for that run and warns that the app must be signed afterwards (`codesign` or `rcodesign`), as it must be for notarization anyway. Without `sign_packs`, the preset's own code signing applies. An ad-hoc signature that Godot applies on Linux is enough to run the app on Apple silicon.
+- When the editor plugin aborts an export, it deletes the pack in a `.app` folder, so `fortressgd export` fails on the missing pack.
+
+**CI.** e2e (`.github/workflows/e2e.yml`) builds the 4.7.2 macOS template on a `macos-26` runner, checks that a second relink gives the same zip, relinks a second project, and scans the trees. It exports the macOS preset on Linux with the shared editor, verifies it, and runs GDRE Tools on its pack. On a Mac it runs the app's arm64 slice and, under Rosetta, its x86_64 slice. With another project's dialect pack in its place, the app refuses to start.
+
+Not yet: published build trees, and `.dmg`/`.pkg`.

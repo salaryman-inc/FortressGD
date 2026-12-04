@@ -41,8 +41,12 @@ Environment switches (set by the test before running `fortressgd export`):
 - FGD_STUB_SIBLING=1: write a pack-less executable at the output path and the
   pack next to it as <stem>.pck (non-embedded Linux/Windows export).
 - FGD_STUB_NO_ARTIFACT=1: write nothing.
-- FGD_STUB_EXE_TEXT: with FGD_STUB_SIBLING=1, text to put in the executable (a
-  planted fingerprint or anchor string).
+- FGD_STUB_EXE_TEXT: with FGD_STUB_SIBLING=1 or FGD_STUB_MACOS=1, text to put in
+  the executable (a planted fingerprint or anchor string).
+- FGD_STUB_MACOS=1: write a macOS app bundle as Godot's macOS exporter does, a
+  .zip holding Game.app or, for an output path ending in .app, the folder:
+  Contents/Info.plist, Contents/MacOS/Game and Contents/Resources/Game.pck. It
+  records the codesign/codesign option it was given in Contents/codesign.txt.
 """
 
 from __future__ import annotations
@@ -200,9 +204,59 @@ def write_artifact(argv: list[str]) -> None:
         raise SystemExit(1)
     files = [f for f in os.environ.get("FGD_STUB_FILES", "main.tscn,main.gdc").split(",") if f]
     pack = build_pack(root, files)
-    if os.environ.get("FGD_STUB_SIBLING") == "1":
+    if os.environ.get("FGD_STUB_MACOS") == "1":
+        _write_macos_bundle(out, pack, root)
+    elif os.environ.get("FGD_STUB_SIBLING") == "1":
         planted = os.environ.get("FGD_STUB_EXE_TEXT", "").encode("utf-8")
         out.write_bytes(b"\x7fELF stub executable without an embedded pack " + planted)
         out.with_suffix(".pck").write_bytes(pack)
     else:
         out.write_bytes(pack)
+
+
+MACOS_PLIST = b"""<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+<key>CFBundleExecutable</key>
+<string>Game</string>
+</dict>
+</plist>
+"""
+
+
+def _codesign_option(root: Path) -> str:
+    """The codesign/codesign value in the presets Godot was given, or "" if unset."""
+    presets = root / "export_presets.cfg"
+    for line in presets.read_text(encoding="utf-8").splitlines() if presets.is_file() else []:
+        if line.startswith("codesign/codesign="):
+            return line.split("=", 1)[1].strip()
+    return ""
+
+
+def _write_macos_bundle(out: Path, pack: bytes, root: Path) -> None:
+    import zipfile
+
+    planted = os.environ.get("FGD_STUB_EXE_TEXT", "").encode("utf-8")
+    files = {
+        "Contents/Info.plist": MACOS_PLIST,
+        "Contents/MacOS/Game": b"\xcf\xfa\xed\xfe stub universal executable " + planted,
+        "Contents/Resources/Game.pck": pack,
+        "Contents/Resources/icon.icns": b"icns",
+        "Contents/codesign.txt": _codesign_option(root).encode("utf-8"),
+    }
+    if out.suffix.lower() == ".app":
+        for rel, data in files.items():
+            dest = out / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        (out / "Contents/MacOS/Game").chmod(0o755)
+        return
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+        for rel, data in files.items():
+            info = zipfile.ZipInfo("Game.app/" + rel, date_time=(2026, 1, 2, 3, 4, 6))
+            info.create_system = 3
+            mode = 0o755 if rel.startswith("Contents/MacOS/") else 0o644
+            info.external_attr = (0o100000 | mode) << 16
+            info.compress_type = zipfile.ZIP_DEFLATED
+            zf.writestr(info, data)

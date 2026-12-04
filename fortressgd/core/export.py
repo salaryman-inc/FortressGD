@@ -15,6 +15,7 @@ from fortressgd.core.errors import NEXT_DOCTOR, NEXT_EXPORT, NEXT_INIT, UserErro
 from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.ini import upsert_ini_key  # noqa: F401  (also re-exported for callers)
 from fortressgd.core.kdf import aes_key_hex, secret_hash
+from fortressgd.core.macos_bundle import MacBundle
 from fortressgd.core.scene_rewrite import mangle_with_scenes
 from fortressgd.core.mangle import (
     binary_resource_paths,
@@ -38,7 +39,6 @@ from fortressgd.core.project import (
 from fortressgd.core.secret import load_secret_hex, secret_bytes_from_hex
 from fortressgd.core.string_table import STRINGS_ENV, format_strings_env, string_key_for_secret
 from fortressgd.core.templates import (
-    DEFAULT_ARCH,
     concrete_godot_tag,
     editor_build_command,
     editor_cache_home,
@@ -47,6 +47,7 @@ from fortressgd.core.templates import (
     missing_template_error,
     patchset_for_tag,
     resolve_cache_dir_from_config,
+    template_arch,
     templates_build_command,
 )
 from fortressgd.generator.dialect import derive_dialect_salt
@@ -259,8 +260,10 @@ def fgd_platform_for_preset(preset: dict[str, Any]) -> str:
         return "windows"
     if "linux" in lower or "x11" in lower:
         return "linux"
+    if "macos" in lower or "mac os" in lower or lower == "osx":
+        return "macos"
     raise UserError(
-        "platform {0!r} is not protected in v1 (windows/linux only)".format(platform),
+        "platform {0!r} is not protected (windows, linux and macos only)".format(platform),
         NEXT_EXPORT,
     )
 
@@ -515,6 +518,32 @@ def _pack_output_path(export_path: str) -> str:
     return str(Path(export_path).with_suffix(".pck"))
 
 
+# Godot's macOS exporter writes these on any host; .dmg and .pkg need a Mac's
+# hdiutil and productbuild, and are not checked or signed here.
+MACOS_EXPORT_SUFFIXES = (".zip", ".app")
+
+
+def _check_macos_preset(preset: dict[str, Any], sign_packs: bool) -> bool:
+    """Refuse a macOS preset FortressGD cannot protect. Returns True when the app's
+    code signing must be off for this export (sign_packs)."""
+    options = preset.get("_options") or {}
+    export_path = str(preset.get("export_path") or "")
+    if Path(export_path).suffix.lower() not in MACOS_EXPORT_SUFFIXES:
+        raise UserError(
+            'macOS preset "{0}" exports to {1}; FortressGD exports macOS apps as .zip or .app '
+            "(make a .dmg or .pkg from the checked app afterwards)".format(preset.get("name"), export_path),
+            NEXT_EXPORT,
+        )
+    arch = str(options.get("binary_format/architecture") or "universal")
+    if arch != "universal":
+        raise UserError(
+            'macOS preset "{0}" exports {1} only; FortressGD macOS templates are universal (x86_64 and '
+            "arm64): set Binary Format → Architecture to universal".format(preset.get("name"), arch),
+            NEXT_EXPORT,
+        )
+    return sign_packs and str(options.get("codesign/codesign", "1")).strip() != "0"
+
+
 def export_preset(
     *,
     preset_name: str,
@@ -575,13 +604,14 @@ def export_preset(
             NEXT_EXPORT,
         )
     platform = fgd_platform_for_preset(preset)
+    macos_codesign_off = platform == "macos" and _check_macos_preset(preset, _production_sign_packs(cfg))
     pset = patchset_for_tag(godot_ver)
     cache = resolve_cache_dir_from_config(cfg)
     sign_packs = _production_sign_packs(cfg)
     template = find_cached_template(
         godot=godot_ver,
         platform=platform,
-        arch=DEFAULT_ARCH,
+        arch=template_arch(platform),
         patchset=pset,
         secrethash=secrethash,
         cache_dir=cache,
@@ -592,7 +622,7 @@ def export_preset(
         unsigned = sign_packs and find_cached_template(
             godot=godot_ver,
             platform=platform,
-            arch=DEFAULT_ARCH,
+            arch=template_arch(platform),
             patchset=pset,
             secrethash=secrethash,
             cache_dir=cache,
@@ -621,6 +651,10 @@ def export_preset(
         "encryption_include_filters",
         _quote_ini(encryption_include_for_preset(preset)),
     )
+    if macos_codesign_off:
+        # sign_packs writes the index signature into the pack after Godot's run,
+        # which would break the code signature Godot gave the app.
+        modified = upsert_ini_key(modified, options_section, "codesign/codesign", "0")
     if derived_hex in modified or hex_secret in modified:
         raise UserError("refusing to write secret or aes_key into export_presets.cfg", NEXT_EXPORT)
 
@@ -647,7 +681,7 @@ def export_preset(
     else:
         binary = find_godot_bin(env)
     export_path = preset.get("export_path") or ""
-    if use_dialect:
+    if use_dialect and platform != "macos":
         out_path = _pack_output_path(export_path)
         cmd = [binary, "--headless", "--path", str(root), "--export-pack", preset_name]
     else:
@@ -697,7 +731,12 @@ def export_preset(
             "scenes reference, which only the mangler does",
             NEXT_DOCTOR,
         )
-    if rewrite_scenes and mangle_on and str(out_path or export_path).lower().endswith(".zip"):
+    if (
+        rewrite_scenes
+        and mangle_on
+        and platform != "macos"
+        and str(out_path or export_path).lower().endswith(".zip")
+    ):
         # The scene check reads the packed scenes; refuse before Godot runs.
         raise UserError("rewrite_scenes does not support .zip exports yet; export a .pck", NEXT_EXPORT)
     # Shaders ship as text; with minify_shaders they ship without comments or
@@ -713,6 +752,12 @@ def export_preset(
     warnings: list[str] = []
     if dotnet_warning:
         warnings.append(dotnet_warning[len("warning: "):])
+    if macos_codesign_off:
+        warnings.append(
+            "sign_packs: the macOS app is exported without a code signature (codesign/codesign = 0 "
+            "for this export), as signing the pack afterwards would break Godot's; sign the app "
+            "after the export (codesign or rcodesign) before you notarize or ship it"
+        )
     identifier_map: dict[str, str] = {}
     if mangle_on:
         raw_sources = {
@@ -817,7 +862,9 @@ def export_preset(
     if artifact and not artifact.is_absolute():
         artifact = root / artifact
     sibling = artifact.with_suffix(".pck")
-    if (out_path or export_path) and not (artifact.is_file() or sibling.is_file()):
+    if (out_path or export_path) and not (
+        artifact.is_file() or sibling.is_file() or (platform == "macos" and artifact.is_dir())
+    ):
         # The plugin deletes the artifact when it cannot filter or mangle the
         # export (Godot 4 gives it no way to fail the run), so Godot exits 0.
         detail = (proc.stderr or proc.stdout or "").strip()
@@ -828,82 +875,99 @@ def export_preset(
             ),
             NEXT_EXPORT,
         )
-    if use_dialect:
-        _require_dialect_pack(artifact, dialect_magic, binary, godot_ver)
-    if nameless_on:
-        if artifact.suffix.lower() == ".zip":
-            raise UserError(
-                "nameless_bytecode does not support .zip exports yet; export a .pck", NEXT_EXPORT
+    # A macOS export is an app bundle; its pack and executable are checked, signed
+    # and verified like a separate .pck and its executable (DESIGN.md §18.9).
+    bundle = MacBundle(artifact) if platform == "macos" else None
+    zip_export = bundle is None and artifact.suffix.lower() == ".zip"
+
+    def pack_target() -> Path:
+        if bundle is not None:
+            return bundle.pack
+        return verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver)
+
+    try:
+        if use_dialect:
+            _require_dialect_pack(bundle.pack if bundle else artifact, dialect_magic, binary, godot_ver)
+        if nameless_on:
+            if zip_export:
+                raise UserError(
+                    "nameless_bytecode does not support .zip exports yet; export a .pck", NEXT_EXPORT
+                )
+            _require_nameless_bytecode(
+                pack_target(),
+                use_dialect=use_dialect,
+                secret=secret,
+                godot_tag=godot_ver,
+                key_epoch=epoch,
+                binary=binary,
             )
-        _require_nameless_bytecode(
-            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
-            use_dialect=use_dialect,
-            secret=secret,
-            godot_tag=godot_ver,
-            key_epoch=epoch,
-            binary=binary,
-        )
-    if strings_on:
-        if artifact.suffix.lower() == ".zip":
-            raise UserError(
-                "encrypt_strings does not support .zip exports yet; export a .pck", NEXT_EXPORT
+        if strings_on:
+            if zip_export:
+                raise UserError(
+                    "encrypt_strings does not support .zip exports yet; export a .pck", NEXT_EXPORT
+                )
+            _require_encrypted_strings(
+                pack_target(),
+                use_dialect=use_dialect,
+                secret=secret,
+                godot_tag=godot_ver,
+                key_epoch=epoch,
+                binary=binary,
+                plain_strings=plain_strings,
             )
-        _require_encrypted_strings(
-            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
-            use_dialect=use_dialect,
-            secret=secret,
-            godot_tag=godot_ver,
-            key_epoch=epoch,
-            binary=binary,
-            plain_strings=plain_strings,
-        )
-    if rewrite_scenes and mangle_on and not _production_verify_on_export(cfg):
-        # With verify_on_export, verify_with_config below runs the same check.
-        _require_scene_names_renamed(
-            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
-            use_dialect=use_dialect,
-            secret=secret,
-            godot_tag=godot_ver,
-            key_epoch=epoch,
-            renamed=sorted(identifier_map),
-        )
-    mangle_summary = ""
-    if mangle_on:
-        from fortressgd.core.mangle_report import analyze_project, summary_line
-
-        written = write_export_source_map(root, artifact, secrethash, identifier_map)
-        map_file = str(written)
-        mangle_summary = summary_line(analyze_project(root, rewrite_scenes=rewrite_scenes))
-
-    if sign_packs:
-        if artifact.suffix.lower() == ".zip":
-            raise UserError(
-                "sign_packs does not support .zip exports yet; export a .pck", NEXT_EXPORT
+        if rewrite_scenes and mangle_on and not _production_verify_on_export(cfg):
+            # With verify_on_export, verify_with_config below runs the same check.
+            _require_scene_names_renamed(
+                pack_target(),
+                use_dialect=use_dialect,
+                secret=secret,
+                godot_tag=godot_ver,
+                key_epoch=epoch,
+                renamed=sorted(identifier_map),
             )
-        _sign_exported_pack(
-            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
-            use_dialect=use_dialect,
-            secret=secret,
-            godot_tag=godot_ver,
-            key_epoch=epoch,
-        )
+        mangle_summary = ""
+        if mangle_on:
+            from fortressgd.core.mangle_report import analyze_project, summary_line
 
-    verify_line = ""
-    if _production_verify_on_export(cfg):
-        from fortressgd.core.verify import format_verify_ok, verify_with_config
+            written = write_export_source_map(root, artifact, secrethash, identifier_map)
+            map_file = str(written)
+            mangle_summary = summary_line(analyze_project(root, rewrite_scenes=rewrite_scenes))
 
-        target = verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver)
-        # The executable next to a separate .pck is scanned too: it is the template,
-        # and must name neither the tool nor the KeyDot anchors (#20). An embedded
-        # pack's executable is the target itself, scanned whole.
-        executable = (
-            artifact
-            if artifact != target and artifact.is_file() and artifact.suffix.lower() != ".pck"
-            else None
-        )
-        verify_line = format_verify_ok(
-            verify_with_config(target, cfg, secret, executable=executable, identifier_map=identifier_map)
-        )
+        if sign_packs:
+            if zip_export:
+                raise UserError(
+                    "sign_packs does not support .zip exports yet; export a .pck", NEXT_EXPORT
+                )
+            _sign_exported_pack(
+                pack_target(),
+                use_dialect=use_dialect,
+                secret=secret,
+                godot_tag=godot_ver,
+                key_epoch=epoch,
+            )
+            if bundle is not None:
+                bundle.write_back()
+
+        verify_line = ""
+        if _production_verify_on_export(cfg):
+            from fortressgd.core.verify import format_verify_ok, verify_with_config
+
+            # The executable next to a separate .pck is scanned too: it is the template,
+            # and must name neither the tool nor the KeyDot anchors (#20). An embedded
+            # pack's executable is the target itself, scanned whole. A macOS bundle is
+            # verified as written, its pack and executable taken from it again.
+            target = artifact if bundle is not None else pack_target()
+            executable = (
+                artifact
+                if bundle is None and artifact != target and artifact.is_file() and artifact.suffix.lower() != ".pck"
+                else None
+            )
+            verify_line = format_verify_ok(
+                verify_with_config(target, cfg, secret, executable=executable, identifier_map=identifier_map)
+            )
+    finally:
+        if bundle is not None:
+            bundle.close()
 
     return {
         "preset": preset_name,
@@ -916,7 +980,7 @@ def export_preset(
         "dialect": "1" if use_dialect else "0",
         "nameless_bytecode": "1" if nameless_on else "0",
         "encrypt_strings": "1" if strings_on else "0",
-        "export_mode": "export-pack" if use_dialect else "export-release",
+        "export_mode": "export-pack" if use_dialect and platform != "macos" else "export-release",
         "mangle_scripts": "1" if mangle_on else "0",
         "rewrite_scenes": "1" if rewrite_scenes and mangle_on else "0",
         "minify_shaders": "1" if minify_on else "0",

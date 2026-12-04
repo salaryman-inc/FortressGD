@@ -25,7 +25,7 @@ from fortressgd.core.paths import images_lock_path, package_root
 from fortressgd.core.templates import (
     DEFAULT_ARCH,
     IMAGE_LOCK_SCHEMA,
-    SUPPORTED_PLATFORMS,
+    DOCKER_PLATFORMS,
     TEMPLATE_LTO,
     build_build_image,
     installed_build_image_inputs,
@@ -77,7 +77,7 @@ def build_and_push(godot: str, platform: str, repository: str, *, revision: str)
     """
     if not _REPOSITORY.match(repository):
         raise UserError("{0} is not a lowercase image repository".format(repository), "pass --repository ghcr.io/<owner>/fortressgd-build")
-    if godot not in SUPPORTED_GODOT or platform not in SUPPORTED_PLATFORMS:
+    if godot not in SUPPORTED_GODOT or platform not in DOCKER_PLATFORMS:
         raise UserError("unsupported godot {0} or platform {1}".format(godot, platform), "see SUPPORTED_GODOT")
     arch = DEFAULT_ARCH
     inputs_id = installed_build_image_inputs(godot, platform, arch=arch, lto=TEMPLATE_LTO)
@@ -113,7 +113,7 @@ def build_and_push(godot: str, platform: str, repository: str, *, revision: str)
 
 def write_lock(entries: list[dict[str, str]], *, commit: str, path: Path | None = None) -> Path:
     """Write images.lock.json: exactly one entry per supported tag and platform."""
-    want = {(g, p, DEFAULT_ARCH) for g in SUPPORTED_GODOT for p in SUPPORTED_PLATFORMS}
+    want = {(g, p, DEFAULT_ARCH) for g in SUPPORTED_GODOT for p in DOCKER_PLATFORMS}
     got = {}
     for entry in entries:
         key = (entry.get("godot"), entry.get("platform"), entry.get("arch"))

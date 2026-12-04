@@ -33,8 +33,16 @@ from fortressgd.generator.dialect import dialect_material
 from fortressgd.generator.generate import render_gen_cpp
 
 KDF_NAME = "FGD-KDF-1"
-SUPPORTED_PLATFORMS = ("linux", "windows")
+SUPPORTED_PLATFORMS = ("linux", "windows", "macos")
+# Built in Docker; macOS templates are built natively on a Mac (core/macos.py).
+DOCKER_PLATFORMS = ("linux", "windows")
+# What `templates build` builds when neither --platform nor platforms.build names any.
+DEFAULT_PLATFORMS = DOCKER_PLATFORMS
 DEFAULT_ARCH = "x86_64"
+# A macOS template is one universal binary (x86_64 and arm64), packaged as Godot's
+# macos.zip, which is what a macOS export preset's custom template names.
+MACOS_ARCH = "universal"
+MACOS_TEMPLATE_SUFFIX = ".zip"
 DOCKER_IMAGE_REPO = "fortressgd-templates"
 # Files baked into the image. The tag is their hash, so an upgraded FortressGD
 # never reuses an image built with an older entrypoint.
@@ -99,16 +107,16 @@ def template_filename(
     require_signature: bool = False,
     key_epoch: int = 0,
 ) -> str:
-    """godot-<ver>-template_release-<platform>-<arch>-fgd<patchset12>-<secrethash16>-g<G>[-e<N>][-sig]
+    """godot-<ver>-template_release-<platform>-<arch>-fgd<patchset12>-<secrethash16>-g<G>[-e<N>][-sig][.zip]
 
     -g<G> is the generator version (CODEGEN_VERSION), so templates from different
     generators never share a name or a cache entry.
 
     -e<N> marks a template whose pack key comes from [production].key_epoch N
     (absent for epoch 0). The -sig variant refuses packs without a valid index
-    signature (sign_packs).
+    signature (sign_packs). A macOS template is a .zip (Godot's macos.zip layout).
     """
-    return "godot-{0}-template_release-{1}-{2}-fgd{3}-{4}{5}{6}{7}".format(
+    return "godot-{0}-template_release-{1}-{2}-fgd{3}-{4}{5}{6}{7}{8}".format(
         godot,
         platform,
         arch,
@@ -117,7 +125,13 @@ def template_filename(
         GENERATOR_SUFFIX,
         "-e{0}".format(key_epoch) if key_epoch else "",
         SIGNATURE_SUFFIX if require_signature else "",
+        MACOS_TEMPLATE_SUFFIX if platform == "macos" else "",
     )
+
+
+def template_arch(platform: str) -> str:
+    """The arch in a platform's template name: universal for macOS, else x86_64."""
+    return MACOS_ARCH if platform == "macos" else DEFAULT_ARCH
 
 
 EDITOR_PLATFORM = "linux"
@@ -668,6 +682,11 @@ def build_templates(
     plats = [normalize_platform(p) for p in platforms]
     if not plats:
         raise UserError("no platforms to build", NEXT_TEMPLATES)
+    if image and "macos" in plats:
+        raise UserError(
+            "--image is a Linux or Windows build image; macOS templates relink in a build tree on the Mac",
+            templates_build_command(tag, "macos"),
+        )
     if image and (from_source or not dialect):
         raise UserError(
             "--image is a build image to relink in; it cannot be used with --from-source or dialect = false",
@@ -685,6 +704,15 @@ def build_templates(
     # Before any build, so a missing pin never leaves a template cached without it.
     commit = upstream_commit(tag_dir)
     pset = patchset_id(template_patchset_inputs(tag_dir))
+    docker_plats = [p for p in plats if p in DOCKER_PLATFORMS]
+    if "macos" in plats:
+        from fortressgd.core import macos
+
+        # Before any Docker build, so a long Linux build never ends in this error.
+        macos.require_macos_tag(tag, tag_dir, root)
+        macos.require_macos_host(tag)
+        if skip_scons or env.get("FORTRESSGD_SKIP_SCONS") == "1":
+            raise UserError("FORTRESSGD_SKIP_SCONS does not apply to macOS templates", NEXT_TEMPLATES)
 
     _salt, _masks, _shards, did = dialect_material(secret, tag, key_epoch=key_epoch)
     needles = secret_needles(secret, tag, key_epoch=key_epoch)
@@ -712,15 +740,25 @@ def build_templates(
         use_image = not from_source and dialect and not skip
         if not from_source and not dialect:
             print("fortressgd: dialect is off; building templates from source", file=sys.stderr)
-        if not _docker_available():
+        if docker_plats and not _docker_available():
             raise ToolError(
                 "docker is required to build templates",
                 "install Docker, then: fortressgd templates build",
             )
-        if not use_image:
+        if docker_plats and not use_image:
             ensure_docker_image()
         produced = []
         for platform in plats:
+            if platform == "macos":
+                produced.append(
+                    _build_macos(
+                        tag=tag, root=root, tag_dir=tag_dir, pset=pset, commit=commit, secrethash=secrethash,
+                        did=did, gen_cpp=gen_cpp, out_dir=out_dir, dest_root=dest_root, needles=needles,
+                        cache_dir=cache_dir, dialect=dialect, require_signature=require_signature,
+                        key_epoch=key_epoch, from_source=from_source, environ=env,
+                    )
+                )
+                continue
             build_image = (
                 resolve_build_image(tag, platform, patches_dir=patches_dir, image=image) if use_image else None
             )
@@ -789,6 +827,48 @@ def build_templates(
             _assert_manifest_safe(dest_man, secrethash, require_signature, key_epoch)
             produced.append(dest_bin)
         return produced
+
+
+def _build_macos(
+    *,
+    tag: str,
+    root: Path,
+    tag_dir: Path,
+    pset: str,
+    commit: str,
+    secrethash: str,
+    did: str,
+    gen_cpp: Path,
+    out_dir: Path,
+    dest_root: Path,
+    needles: list,
+    cache_dir: str | Path | None,
+    dialect: bool,
+    require_signature: bool,
+    key_epoch: int,
+    from_source: bool,
+    environ: dict[str, str],
+) -> Path:
+    """Build the macOS template on this Mac (core/macos.py) and cache it."""
+    from fortressgd.core.macos import build_macos_template
+
+    name = template_filename(
+        tag, "macos", MACOS_ARCH, pset, secrethash, require_signature=require_signature, key_epoch=key_epoch
+    )
+    mac_out = out_dir / "macos"
+    mac_out.mkdir()
+    src_zip, src_man = build_macos_template(
+        tag=tag, root=root, tag_dir=tag_dir, patchset=pset, commit=commit, secrethash=secrethash,
+        dialect_id=did, gen_cpp=gen_cpp, out_dir=mac_out, name=name, needles=needles, cache_dir=cache_dir,
+        dialect=dialect, require_signature=require_signature, key_epoch=key_epoch,
+        generator=CODEGEN_VERSION, from_source=from_source, environ=environ,
+    )
+    dest_zip = dest_root / name
+    dest_man = dest_root / (name + ".manifest.json")
+    shutil.copy2(src_zip, dest_zip)
+    shutil.copy2(src_man, dest_man)
+    _assert_manifest_safe(dest_man, secrethash, require_signature, key_epoch)
+    return dest_zip
 
 
 _IMAGE_ID = re.compile(r"^sha256:[0-9a-f]{64}$")

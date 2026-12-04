@@ -4,8 +4,8 @@
 # so FortressGD templates support the same features as the official ones:
 #   all platforms: AccessKit (screen readers), statically linked
 #   windows:       Direct3D 12, ANGLE (OpenGL on D3D11) and WinRT (OneCore TTS)
-#   macos:         ANGLE (OpenGL on Metal) and MoltenVK (Vulkan on Metal); the
-#                  macOS template is a prototype (#90)
+#   macos:         ANGLE (OpenGL on Metal) and MoltenVK (Vulkan on Metal), as
+#                  Godot's macOS release links them (#90)
 # Godot 4.7.2 ships an install script for each; they pin the versions for this
 # tag and install under bin/build_deps, where detect.py looks by default.
 # Usage, from the Godot source tree: sh build-deps.sh <linux|windows|macos>
@@ -39,6 +39,8 @@ elif [ "$platform" = "macos" ]; then
         "$mvk_dir/MoltenVK-macos.tar" "$mvk_sha256" >&2
     tar -C "$mvk_dir" -xf "$mvk_dir/MoltenVK-macos.tar"
     rm -f "$mvk_dir/MoltenVK-macos.tar"
-    flags="$flags angle=yes vulkan=yes vulkan_sdk_path=$mvk_dir/MoltenVK/MoltenVK/static/MoltenVK.xcframework"
+    # Relative to the tree, as SCons runs from its root: a build tree keeps working
+    # when the cache that holds it moves, and its recorded flags name no host path.
+    flags="$flags angle=yes vulkan=yes vulkan_sdk_path=bin/build_deps/moltenvk/MoltenVK/MoltenVK/static/MoltenVK.xcframework"
 fi
 printf '%s\n' "$flags"

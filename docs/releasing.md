@@ -8,6 +8,8 @@ A FortressGD release publishes three things, all from `.github/workflows/release
 
 The workflow attests provenance for every image, the wheel, the sdist and the lock with `actions/attest-build-provenance`.
 
+There are no macOS build images: Apple's SDK may not be redistributed, so macOS templates are built on a Mac in build trees that `templates build` compiles there once per arch (DESIGN.md §18.9). Publishing prebuilt trees is a possible follow-up.
+
 ## Installing a release
 
 Install the wheel from the release, not from a git tag. A git install has no lock, so it compiles each build image on your machine the first time (35 to 45 minutes per platform on a GitHub-hosted runner):
@@ -88,7 +90,7 @@ A rebuilt build image does not have the published image's digest, and FortressGD
   Pinning a dated [snapshot](https://snapshot.ubuntu.com) would fix the versions, but in testing it served packages at tens of kB/s, against seconds from the archive, which is too slow for a release build.
 - **Layer metadata.** Every layer records file modification times, and apt and dpkg leave logs and caches. Each image build writes new ones.
 - **The compiled tree.** SCons's database (`.sconsign.dblite`) records the time of each file it built.
-- **Unhashed downloads.** For Windows, Godot's own `misc/scripts/install_d3d12_sdk_windows.py` (run by `build-deps.sh`) downloads Mesa NIR, the DirectX Agility SDK and PIX by version, with no hash check.
+- **Unhashed downloads.** For Windows, Godot's own `misc/scripts/install_d3d12_sdk_windows.py` (run by `build-deps.sh`) downloads Mesa NIR, the DirectX Agility SDK and PIX by version, with no hash check. For macOS, `build-deps.sh` checks MoltenVK's sha256, but Godot's `install_angle.py` downloads ANGLE by version without one, as it does for Windows.
 - **Git metadata.** The clone's `.git` directory (its index records file times) is part of the image.
 
 Two relinks in one image avoid all of these, so that is what the check above relies on. On Windows, the entrypoint links with `--no-insert-timestamp`; otherwise MinGW writes the link time into the executable's header.

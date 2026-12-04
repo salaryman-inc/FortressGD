@@ -26,7 +26,9 @@ from fortressgd.core.secret import (
     secret_status,
     write_secret_file,
 )
+from fortressgd.core.macos import host_is_macos
 from fortressgd.core.templates import (
+    DEFAULT_PLATFORMS,
     SUPPORTED_PLATFORMS,
     build_editor,
     build_templates,
@@ -94,14 +96,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     tmpl = sub.add_parser("templates", help="build or list FortressGD export templates")
     tmpl_sub = tmpl.add_subparsers(dest="templates_command", required=True)
-    build = tmpl_sub.add_parser("build", help="build template_release via Docker")
+    build = tmpl_sub.add_parser(
+        "build", help="build template_release (Linux and Windows in Docker, macOS natively on a Mac)"
+    )
     build.add_argument("--godot", default=None, help="Godot version (default: toml)")
     build.add_argument(
         "--platform",
         action="append",
         dest="platforms",
         choices=list(SUPPORTED_PLATFORMS),
-        help="windows or linux (repeatable; default: toml platforms.build)",
+        help="linux, windows or macos (repeatable; default: toml platforms.build, else linux and windows). "
+        "macOS templates are built on a Mac with Xcode",
     )
     build.add_argument("--secret-file", default=argparse.SUPPRESS, help=secret_file_help)
     build.add_argument(
@@ -261,7 +266,20 @@ def cmd_templates_build(args: argparse.Namespace) -> int:
         if isinstance(listed, list) and listed:
             platforms = [str(p) for p in listed]
         else:
-            platforms = list(SUPPORTED_PLATFORMS)
+            platforms = list(DEFAULT_PLATFORMS)
+        # platforms.build lists every platform the project ships; a Mac builds the
+        # macOS template and Linux or Windows hosts build the rest (DESIGN.md §18.9).
+        if "macos" in [p.strip().lower() for p in platforms] and not host_is_macos():
+            platforms = [p for p in platforms if p.strip().lower() != "macos"]
+            sys.stderr.write(
+                "note: skipping macos: macOS templates are built on a Mac "
+                "(there: fortressgd templates build --platform macos)\n"
+            )
+            if not platforms:
+                raise UserError(
+                    "platforms.build lists only macos, and macOS templates are built on a Mac",
+                    "on a Mac: fortressgd templates build --godot {0} --platform macos".format(godot),
+                )
     dialect = True
     require_signature = bool(args.require_signature)
     if cfg:

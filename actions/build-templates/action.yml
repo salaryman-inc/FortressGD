@@ -5,7 +5,7 @@ inputs:
     description: "Godot version tag without -stable, e.g. 4.6.2"
     required: true
   platforms:
-    description: "Comma-separated platforms: linux,windows"
+    description: "Comma-separated platforms: linux,windows,macos. macos needs a macOS runner (e.g. macos-26) with Xcode; linux and windows need Docker."
     required: true
     default: "linux"
   secret:
@@ -103,6 +103,37 @@ runs:
         path: ~/.cache/fortressgd/templates
         key: fgd-templates-${{ steps.meta.outputs.godot }}-${{ steps.meta.outputs.patchset }}-${{ steps.meta.outputs.secret_hash }}${{ steps.meta.outputs.generator }}-${{ inputs.platforms }}-e${{ inputs.key_epoch }}${{ inputs.sign_packs == 'true' && '-sig' || '' }}
 
+    # macOS templates are compiled on the runner itself (DESIGN.md §18.9), with the
+    # SCons Godot's release uses, in a venv of its own (Homebrew's Python refuses
+    # pip installs). Each arch's build tree is cached: the first build compiles
+    # Godot (about 15 minutes per arch), later ones relink in seconds.
+    - name: Set up the macOS toolchain
+      id: macos
+      if: contains(inputs.platforms, 'macos')
+      shell: bash
+      working-directory: ${{ github.action_path }}/../..
+      env:
+        GODOT_VERSION: ${{ inputs.godot_version }}
+      run: |
+        set -euo pipefail
+        if [ "$RUNNER_OS" != "macOS" ]; then
+          echo "error: platforms includes macos, which needs a macOS runner (runs-on: macos-26)" >&2
+          exit 1
+        fi
+        venv="$RUNNER_TEMP/fortressgd-venv"
+        python3 -m venv "$venv"
+        "$venv/bin/python" -m pip install --quiet "scons==4.10.1"
+        echo "FGD_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
+        echo "$venv/bin" >> "$GITHUB_PATH"
+        echo "tree_key=$("$venv/bin/python" -m fortressgd.core.macos tree-key --godot "$GODOT_VERSION")" >> "$GITHUB_OUTPUT"
+
+    - name: Restore the macOS build trees
+      if: contains(inputs.platforms, 'macos')
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/fortressgd/build-trees
+        key: fgd-macos-trees-${{ steps.meta.outputs.godot }}-${{ steps.macos.outputs.tree_key }}
+
     # A release's build image digests ship in its wheel and as a release asset,
     # not in the git tag this action runs from (DESIGN.md §18.4). At a release
     # tag, fetch the asset, check that this repository's release workflow attested
@@ -163,7 +194,7 @@ runs:
           ARGS+=(--require-signature)
         fi
         ARGS+=(--key-epoch "$KEY_EPOCH")
-        python3 bin/fortressgd templates build --godot "${{ inputs.godot_version }}" "${ARGS[@]}" 2>&1 \
+        "${FGD_PYTHON:-python3}" bin/fortressgd templates build --godot "${{ inputs.godot_version }}" "${ARGS[@]}" 2>&1 \
           | tee "$RUNNER_TEMP/fortressgd-templates-build.log"
 
     # Runs even when the build failed, before actions/cache saves in its post step
@@ -180,6 +211,11 @@ runs:
       run: |
         set -euo pipefail
         PATHS=("$HOME/.cache/fortressgd/templates" "$RUNNER_TEMP/fortressgd-templates-build.log")
+        # A build tree outlives the build, so it is checked too: each relink removes
+        # the project's generated code from it again (DESIGN.md §18.9).
+        if [ -d "$HOME/.cache/fortressgd/build-trees" ]; then
+          PATHS+=("$HOME/.cache/fortressgd/build-trees")
+        fi
         if [ -n "$SCAN_PATHS" ]; then
           IFS=',' read -r -a EXTRA <<< "$SCAN_PATHS"
           PATHS+=("${EXTRA[@]}")

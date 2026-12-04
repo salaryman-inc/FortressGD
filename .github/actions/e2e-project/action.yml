@@ -43,7 +43,9 @@ runs:
         # tar keeps the hidden .fortressgd.secret and file modes.
         tar -C "$(dirname "$PROJ")" -xf "$RUNNER_TEMP/project-artifact/project.tar"
         cd "$PROJ"
-        sed -i "s/^dialect = .*/dialect = $DIALECT/; s/^sign_packs = .*/sign_packs = $SIGN_PACKS/" .fortressgd.toml
+        # -i.bak works with GNU and BSD sed: this also runs on macOS runners.
+        sed -i.bak "s/^dialect = .*/dialect = $DIALECT/; s/^sign_packs = .*/sign_packs = $SIGN_PACKS/" .fortressgd.toml
+        rm -f .fortressgd.toml.bak
         grep -q "^dialect = $DIALECT\$" .fortressgd.toml
         grep -q "^sign_packs = $SIGN_PACKS\$" .fortressgd.toml
         fortressgd doctor

@@ -288,15 +288,21 @@ def doctor_project(
 
 
 def _build_image_lines(cfg: dict, version: str) -> list[str]:
-    """The pinned build images a dialect project's templates relink in (DESIGN.md §18.4)."""
-    from fortressgd.core.templates import SUPPORTED_PLATFORMS, build_image_status, concrete_godot_tag
+    """The pinned build images a dialect project's templates relink in (DESIGN.md §18.4),
+    and the Mac toolchain when the project builds macOS templates (§18.9)."""
+    from fortressgd.core.templates import DEFAULT_PLATFORMS, DOCKER_PLATFORMS, build_image_status, concrete_godot_tag
 
-    production = cfg.get("production") or {}
-    if not production.get("dialect", True):
-        return []
     listed = (cfg.get("platforms") or {}).get("build")
-    platforms = [str(p) for p in listed] if isinstance(listed, list) and listed else list(SUPPORTED_PLATFORMS)
-    return build_image_status(concrete_godot_tag(version), [p for p in platforms if p in SUPPORTED_PLATFORMS])
+    platforms = [str(p).strip().lower() for p in listed] if isinstance(listed, list) and listed else list(DEFAULT_PLATFORMS)
+    lines: list[str] = []
+    production = cfg.get("production") or {}
+    if production.get("dialect", True):
+        lines += build_image_status(concrete_godot_tag(version), [p for p in platforms if p in DOCKER_PLATFORMS])
+    if "macos" in platforms:
+        from fortressgd.core.macos import toolchain_status
+
+        lines += toolchain_status()
+    return lines
 
 
 def _check_secret_hygiene(

@@ -35,6 +35,8 @@ fortressgd = "fortressgd.cli.main:main"
 # Optional: AES through OpenSSL (~700x faster pack decryption/encryption).
 # Without it FortressGD uses its pure-Python AES and needs no dependencies.
 fast = ["cryptography>=3.1"]
+# macOS templates are built natively on a Mac with the SCons Godot's release uses.
+macos = ["scons==4.10.1"]
 
 [tool.setuptools.dynamic]
 version = { attr = "fortressgd.core.version.__version__" }

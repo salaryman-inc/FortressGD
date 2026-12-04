@@ -4,7 +4,7 @@ encrypted string constants, pack signatures."""
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -558,6 +558,21 @@ def verify_with_config(
         godot_tag = concrete_godot_tag(str(cfg["godot"]))
     if config_needs_secret(cfg) and not godot_tag:
         raise PackError("verify needs the godot version from .fortressgd.toml", NEXT_VERIFY)
+    from fortressgd.core.macos_bundle import MacBundle, is_macos_bundle
+
+    if is_macos_bundle(Path(artifact)):
+        # A macOS export (DESIGN.md §18.9): the pack in Contents/Resources, and the
+        # game executable in Contents/MacOS scanned with it.
+        with MacBundle(Path(artifact)) as bundle:
+            result = verify_with_config(
+                bundle.pack,
+                cfg,
+                secret,
+                executable=executable or bundle.executable,
+                # The names found above, from the map of the bundle (not of its pack).
+                identifier_map=dict.fromkeys(renamed, "") if renamed is not None else None,
+            )
+        return replace(result, artifact=Path(artifact))
     result = verify_artifact(
         artifact,
         include=_filter_patterns(cfg, "include"),
