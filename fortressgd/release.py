@@ -2,7 +2,7 @@
 
 Not part of the `fortressgd` command. The release workflow runs:
 
-    python -m fortressgd.release check-version --tag v0.2.0
+    python -m fortressgd.release check-version --tag v0.3.0
     python -m fortressgd.release build-image --godot 4.6.2 --platform linux \\
         --repository ghcr.io/<owner>/fortressgd-build --out entry.json
     python -m fortressgd.release write-lock --commit <sha> entry-*.json
