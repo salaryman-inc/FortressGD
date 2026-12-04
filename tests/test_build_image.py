@@ -37,7 +37,11 @@ gen = pathlib.Path("core/fortressgd_gen.cpp")
 stamp = pathlib.Path(".fake-scons-gen.md5")
 digest = hashlib.md5(gen.read_bytes()).hexdigest()
 if os.environ.get("FAKE_SCONS_STALE") != "1" and (not stamp.exists() or stamp.read_text() != digest):
-    print("Compiling core/fortressgd_gen.cpp ...")
+    if os.environ.get("FAKE_SCONS_COLOR") == "1":
+        # Godot colors its output where it detects CI, as on GitHub's macOS runners.
+        print("\\033[34mCompiling \\033[1mcore/fortressgd_gen.cpp\\033[22;23;24;29m ...\\033[0m")
+    else:
+        print("Compiling core/fortressgd_gen.cpp ...")
 stamp.write_text(digest)
 args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a and not a.startswith("-"))
 suffix = ".exe" if args["platform"] == "windows" else ""
@@ -206,6 +210,12 @@ class BuildImageModeTests(unittest.TestCase):
                 run = self._run(self._relink_env(**extra))
                 self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
                 self.assertIn(message, run.stderr)
+
+    def test_relink_reads_colored_scons_output(self) -> None:
+        self._prebuild()
+        run = self._run(self._relink_env(FAKE_SCONS_COLOR="1"))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("relink compiled 1 file(s)", run.stdout)
 
     def test_relink_fails_when_the_generated_file_was_not_recompiled(self) -> None:
         self._prebuild()

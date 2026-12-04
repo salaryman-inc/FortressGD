@@ -397,10 +397,12 @@ if [ "$FGD_MODE" = "relink" ]; then
     LTO_ARGS="$(lto_args "$FGD_LTO")"
     run_scons
     # The relink must have compiled the mounted file; otherwise the binary would be
-    # linked against whatever object the image held.
-    grep -q "Compiling core/fortressgd_gen\.cpp" "$SCONS_LOG" \
+    # linked against whatever object the image held. Godot colors its output where
+    # it detects CI (GitHub's macOS runners), so drop the escape codes first.
+    tr -d '\033' < "$SCONS_LOG" | sed 's/\[[0-9;]*m//g' > "$SCONS_LOG.plain"
+    grep -q "Compiling core/fortressgd_gen\.cpp" "$SCONS_LOG.plain" \
         || err "relink did not recompile core/fortressgd_gen.cpp"
-    echo "fortressgd: relink compiled $(grep -c 'Compiling ' "$SCONS_LOG" || true) file(s)"
+    echo "fortressgd: relink compiled $(grep -c 'Compiling ' "$SCONS_LOG.plain" || true) file(s)"
 else
     clone_godot
     # shellcheck disable=SC2086
