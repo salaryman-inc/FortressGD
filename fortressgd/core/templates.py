@@ -26,6 +26,7 @@ from fortressgd.core.patches import (
 from fortressgd.core.leakscan import format_leaks, redact, scan_paths, secret_needles
 from fortressgd.core.paths import default_cache_dir, docker_dir, images_lock_path, patches_root
 from fortressgd.core.secret import load_secret_hex, secret_bytes_from_hex
+from fortressgd.core.version import __version__
 from fortressgd.core.version import concrete_godot_tag  # noqa: F401  (re-exported)
 from fortressgd.generator.codeseed import CODEGEN_VERSION
 from fortressgd.generator.dialect import dialect_material
@@ -681,6 +682,8 @@ def build_templates(
     root = patches_root() if patches_dir is None else Path(patches_dir)
     tag_dir = patch_dir_for_tag(tag, root)
     require_series(tag_dir)
+    # Before any build, so a missing pin never leaves a template cached without it.
+    commit = upstream_commit(tag_dir)
     pset = patchset_id(template_patchset_inputs(tag_dir))
 
     _salt, _masks, _shards, did = dialect_material(secret, tag, key_epoch=key_epoch)
@@ -782,7 +785,7 @@ def build_templates(
                 )
             shutil.copy2(src_bin, dest_bin)
             shutil.copy2(src_man, dest_man)
-            _record_provenance(dest_man, tag_dir, build_image or docker_image())
+            _record_provenance(dest_man, commit, build_image)
             _assert_manifest_safe(dest_man, secrethash, require_signature, key_epoch)
             produced.append(dest_bin)
         return produced
@@ -800,17 +803,26 @@ def _image_id(ref: str) -> str:
     return value if run.returncode == 0 and _IMAGE_ID.match(value) else ""
 
 
-def _record_provenance(manifest: Path, tag_dir: Path, image: str) -> None:
-    """Add what a template was built from to its cached manifest (DESIGN.md §14):
-    the upstream Godot commit and the image the build ran in. A relink in the same
-    image with the same secret, epoch and options gives the same bytes, so
-    `templates build --image <build_image>` reproduces the template."""
+def _record_provenance(manifest: Path, commit: str, build_image: str | None) -> None:
+    """Add what a template was built from to its cached manifest (DESIGN.md §14).
+
+    A relink records the build image it ran in: relinking the same project in that
+    image gives the same bytes, so `templates build --image <build_image>`
+    reproduces the template. A source build records the toolchain image instead,
+    which is not a build image and cannot be passed to --image.
+    """
     data = json.loads(manifest.read_text(encoding="utf-8"))
-    data["godot_commit"] = upstream_commit(tag_dir)
-    data["build_image"] = image
-    image_id = _image_id(image)
-    if image_id:
-        data["build_image_id"] = image_id
+    data["godot_commit"] = commit
+    data["fortressgd_version"] = __version__
+    if build_image:
+        data["build_mode"] = "relink"
+        data["build_image"] = build_image
+        image_id = _image_id(build_image)
+        if image_id:
+            data["build_image_id"] = image_id
+    else:
+        data["build_mode"] = "source"
+        data["toolchain_image"] = docker_image()
     write_manifest(manifest, data)
 
 

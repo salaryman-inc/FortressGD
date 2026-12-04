@@ -149,10 +149,11 @@ for line in (patches / "series").read_text(encoding="utf-8").splitlines():
     name = line.split("#", 1)[0].strip()
     if name:
         names.append(name)
-# Same inputs as fortressgd/core/patches.py patchset_inputs: series patches, then build-deps.sh.
-deps = patches / "build-deps.sh"
-if deps.is_file():
-    names.append("build-deps.sh")
+# Same inputs as fortressgd/core/patches.py patchset_inputs: series patches,
+# build-deps.sh, then the pinned upstream commit.
+for extra in ("build-deps.sh", "godot-commit"):
+    if (patches / extra).is_file():
+        names.append(extra)
 paths = [patches / n for n in names]
 # Templates (COMMON_DIR set): fortressgd/core/patches.py TEMPLATE_COMMON_FILES too.
 if common:
@@ -184,7 +185,8 @@ DIALECT_ID="${FGD_DIALECT_ID:-}"
 
 # The upstream commit the tag must name ($PATCHES_DIR/godot-commit, #25).
 pinned_commit() {
-    PIN="$(grep -v '^[[:space:]]*#' "$PATCHES_DIR/godot-commit" 2>/dev/null | tr -d '[:space:]' || true)"
+    # As fortressgd/core/patches.py upstream_commit: a # starts a comment anywhere.
+    PIN="$(sed 's/#.*//' "$PATCHES_DIR/godot-commit" 2>/dev/null | tr -d '[:space:]' || true)"
     printf '%s\n' "$PIN" | grep -Eq '^[0-9a-f]{40}$' \
         || err "$PATCHES_DIR/godot-commit must hold the 40-hex upstream commit of $GODOT_VERSION"
     printf '%s\n' "$PIN"

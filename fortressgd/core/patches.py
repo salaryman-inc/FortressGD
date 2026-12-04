@@ -81,14 +81,17 @@ def require_series(tag_dir: Path) -> list[str]:
 
 
 def patchset_inputs(tag_dir: Path) -> list[Path]:
-    """Files whose bytes define a template build: the series patches, then build-deps.sh.
+    """Files whose bytes define a template build: the series patches, build-deps.sh,
+    then the pinned upstream commit (godot-commit, #25), so a new pin renames
+    templates and a relink refuses an image cloned at another commit.
 
     The entrypoint computes the same id inside the container; keep the order.
     """
     files = patch_files(tag_dir)
-    deps = Path(tag_dir) / BUILD_DEPS_NAME
-    if deps.is_file():
-        files.append(deps)
+    for name in (BUILD_DEPS_NAME, UPSTREAM_COMMIT_NAME):
+        path = Path(tag_dir) / name
+        if path.is_file():
+            files.append(path)
     return files
 
 

@@ -619,13 +619,17 @@ Manual / nightly:
 - Docker image built from this repo; pin base image digests.
 - `fortressgd doctor` warns if plugin files differ from the CLI package version.
 - Refuse to run `templates build` if `series` is empty or `git apply --check` fails.
-- Pin each Godot tag's upstream commit in `patches/<tag>/godot-commit` (#25). The entrypoint refuses a clone of the tag at any other commit. The build image inputs id (§18.4) covers the commit, and the test suite downloads upstream files by commit, not by tag. CI fails if an upstream tag no longer names the pinned commit (`tests/test_patches.py`) or if the series no longer applies.
-- **Reproducible relinks.** The same project (secret, `key_epoch`, `sign_packs`) relinked in the same build image gives a byte-identical template. Two Linux 4.6.2 relinks in one local image gave the same SHA-256. GCC's LTO and GNU ld's build id are deterministic, and the strip is too. MinGW ld writes the link time into the PE header by default, so the entrypoint links Windows with `-Wl,--no-insert-timestamp`. The e2e workflow relinks one Linux project twice and runs `cmp`, and checks that the Windows template's PE timestamp is 0 (`tests/pe_timestamp.py`).
-- `templates build` adds provenance to each cached template's manifest: `godot_commit`, `build_image` (for a release install, the pinned `@sha256:` reference) and `build_image_id` (Docker's content id). `docs/releasing.md` shows how someone with the secret rebuilds a template in that image and compares the two.
+- Pin each Godot tag's upstream commit in `patches/<tag>/godot-commit` (#25). The entrypoint refuses a clone of the tag at any other commit. The pin is a patchset input (after `build-deps.sh`), so template and editor names, cache keys and the relink's state check all cover it, and the build image inputs id (§18.4) covers it too. The test suite downloads upstream files by commit, not by tag. CI fails if an upstream tag no longer names the pinned commit (`tests/test_patches.py`) or if the series no longer applies.
+- **Reproducible relinks.** The same project (secret, `key_epoch`, `sign_packs`) relinked in the same build image gives a byte-identical template:
+  - Linux: two 4.6.2 relinks in one local image gave the same SHA-256, and the e2e workflow relinks one project twice and runs `cmp`. GCC's LTO, GNU ld's build id and the strip are deterministic.
+  - Windows: MinGW ld writes the link time into the PE header by default, so the entrypoint links with `-Wl,--no-insert-timestamp`. With it, two 4.6.2 relinks in one local image gave the same SHA-256. A CI test (`tests/test_reproducible.py`, compilers job) links twice with it and compares, with a control that the stamp is there without it. The e2e workflow checks the Windows template's PE timestamp is 0 (`tests/pe_timestamp.py`). It builds the Windows template from source, so e2e compares no two Windows relinks.
+  - Source builds (`--from-source`, `dialect = false`) are not checked for reproducibility.
+- `templates build` adds provenance to each cached template's manifest: `godot_commit`, `fortressgd_version`, `build_mode` (`relink` or `source`), and for a relink `build_image` (for a release install, the pinned `@sha256:` reference) and `build_image_id` (Docker's content id), or for a source build `toolchain_image`. It resolves the pin before building. `docs/releasing.md` shows how someone with the secret rebuilds a template in that image and compares the two.
 - **Build images do not reproduce bit for bit.** Rebuilding one from the same inputs gives a different digest, for these reasons:
   - `Dockerfile.templates` installs Ubuntu packages from the live archive. The base image is pinned by digest, and the image lists the versions it got in `/usr/share/fortressgd/fortressgd-toolchain.txt`. A dated snapshot.ubuntu.com would pin them, but in testing it served packages at about 45 kB/s, which is too slow for a release build.
   - Layer file times, plus apt and dpkg logs and caches.
-  - SCons's `.sconsign.dblite`, which records build times.
+  - SCons's `.sconsign.dblite`, which records build times, and the clone's `.git` index, which records file times.
+  - On Windows, Godot's `misc/scripts/install_d3d12_sdk_windows.py` (run by `build-deps.sh`) downloads Mesa NIR, the Agility SDK and PIX by version, without a hash check. FortressGD's own downloads in `build-deps.sh` are checked by SHA-256.
 
   A published image is verified by its digest and attestation, not by a rebuild. SCons comes from Ubuntu (4.5.2), not PyPI.
 - Treat `fortressgd/generator/` output as untrusted C to embed: headers only, no executable code snippets from the secret. §18 replaces this rule for generator v2 (0.2), with the constraints in §18.3.
@@ -654,7 +658,7 @@ When implementing from this spec:
 | Official editor | Unmodified Godot from godotengine.org |
 | Template | `target=template_release` binary players run |
 | Dialect | Per-secret pack magic + index layout |
-| Patchset id | Hash of applied patches for a Godot tag |
+| Patchset id | Hash of a Godot tag's patches, `build-deps.sh` and pinned upstream commit |
 | FGD-KDF-1 | HKDF-SHA256 key derivation in §5.2 |
 | Production export | FortressGD-enabled release preset |
 

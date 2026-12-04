@@ -40,26 +40,35 @@ To use no prebuilt toolchain at all, build with `fortressgd templates build --fr
 
 ## Verifying a template
 
-A relink is reproducible. The same project (secret, `key_epoch` and `sign_packs`) relinked in the same build image gives a byte-identical template. The e2e workflow checks this for Linux by relinking one project twice. For Windows, it checks that the template carries no link time. So anyone who holds the project's secret can rebuild a template and compare it with the one they were given, for example from the `build-templates` Action or a teammate.
+A relink is reproducible. The same project (secret, `key_epoch` and `sign_packs`) relinked in the same build image gives a byte-identical template. The e2e workflow checks this for Linux by relinking one project twice. For Windows, a CI test links twice with the template build's flags and compares, and e2e checks that the Windows template carries no link time. So anyone who holds the project's secret can rebuild a template in the image that built it and compare the two.
 
 Each cached template has a manifest next to it, `<template>.manifest.json`, which records what it was built from:
 
-- `godot_commit`: the upstream Godot commit. `patches/<tag>/godot-commit` pins it, a build refuses a clone of the tag at any other commit, and CI checks that the tag still points there.
-- `patchset_id`: the patches and fixed files compiled in.
-- `build_image`: the image the relink ran in. With a release install it is `ghcr.io/salaryman-inc/fortressgd-build@sha256:<digest>` from `images.lock.json`, which you can check with `gh attestation verify` (above).
-- `build_image_id`: Docker's content id for that image.
+- `godot_commit`: the upstream Godot commit. `patches/<tag>/godot-commit` pins it, a build refuses a clone of the tag at any other commit, and CI checks that the tag still points there. The pin is part of the patchset id, so a new pin also renames templates.
+- `patchset_id`: the patches, the pin and the fixed files compiled in.
+- `fortressgd_version`: the CLI that generated the project's code. Rebuild with the same version.
+- `build_mode`: `relink` (in a build image) or `source` (a full compile, with `--from-source` or `dialect = false`).
+- `build_image` (relinks only): the image the relink ran in. With a release install it is `ghcr.io/salaryman-inc/fortressgd-build@sha256:<digest>` from `images.lock.json`, which you can check with `gh attestation verify` (above). `build_image_id` is Docker's content id for it.
+- `toolchain_image` (source builds only): the local toolchain image the compile ran in.
 
-To check a template, run these in the project:
+To check a relinked template, run these in the project that built it, so that its `.fortressgd.toml` and secret are the ones used. The template is in `<cache_dir>/templates/`, where `cache_dir` is `[templates].cache_dir` in `.fortressgd.toml` (default `~/.cache/fortressgd`). `fortressgd templates list` prints the cached names.
 
 ```bash
 t=~/.cache/fortressgd/templates/godot-4.7.2-template_release-linux-x86_64-fgd<patchset>-<secret_hash>-g6
+m="$t.manifest.json"
+jq '{fortressgd_version, build_mode, build_image, build_image_id, key_epoch, require_signature}' "$m"
+# The image must be the one the manifest names, not a rebuilt one with the same tag.
+[ "$(docker image inspect --format '{{.Id}}' "$(jq -r .build_image "$m")")" = "$(jq -r .build_image_id "$m")" ]
 mv "$t" /tmp/to-check                # the cache holds one template per name
-jq '{build_image, key_epoch, require_signature}' "$t.manifest.json"
-fortressgd templates build --godot 4.7.2 --platform linux --image "$(jq -r .build_image "$t.manifest.json")"
+cp "$m" /tmp/to-check.manifest.json
+fortressgd templates build --godot 4.7.2 --platform linux \
+  --image "$(jq -r .build_image /tmp/to-check.manifest.json)" --key-epoch "$(jq -r .key_epoch /tmp/to-check.manifest.json)"
 cmp /tmp/to-check "$t" && echo "same template"
 ```
 
-Pass `--key-epoch` and `--require-signature` if the manifest shows a non-zero epoch or `true`. If the template was built in a local image (`fortressgd-build:godot…`, a source checkout's image), rebuild on that machine. Another machine's local image is a different build, as the next section explains.
+`sign_packs` in `.fortressgd.toml` selects the `-sig` variant. It must match `require_signature` in the manifest, or the rebuild produces a template with a different name. A pinned image (`ghcr.io/…@sha256:…`) can be pulled anywhere. A local image (`fortressgd-build:godot…`) exists only on the machine that built it, and a rebuilt one is a different image, as the next section explains. That includes templates from the `build-templates` Action at anything other than a release tag: the Action then compiles a build image on the runner, so only a release-tag run can be checked this way.
+
+For `build_mode` `source`, rebuild with `--from-source` (or with `dialect = false`, which always builds from source). Whether two source builds give the same bytes has not been checked.
 
 ### What does not reproduce
 
@@ -74,6 +83,8 @@ A rebuilt build image does not have the published image's digest, and FortressGD
   Pinning a dated [snapshot](https://snapshot.ubuntu.com) would fix the versions, but in testing it served packages at tens of kB/s, against seconds from the archive, which is too slow for a release build.
 - **Layer metadata.** Every layer records file modification times, and apt and dpkg leave logs and caches. Each image build writes new ones.
 - **The compiled tree.** SCons's database (`.sconsign.dblite`) records the time of each file it built.
+- **Unhashed downloads.** For Windows, Godot's own `misc/scripts/install_d3d12_sdk_windows.py` (run by `build-deps.sh`) downloads Mesa NIR, the DirectX Agility SDK and PIX by version, with no hash check.
+- **Git metadata.** The clone's `.git` directory (its index records file times) is part of the image.
 
 Two relinks in one image avoid all three, so that is what the check above relies on. On Windows, the entrypoint links with `--no-insert-timestamp`; otherwise MinGW writes the link time into the executable's header.
 

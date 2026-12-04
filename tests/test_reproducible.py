@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 import struct
+import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -40,6 +44,36 @@ class PeTimestampTests(unittest.TestCase):
             self.assertEqual(pe_main([str(path)]), 0)
             path.write_bytes(_pe(1700000000))
             self.assertEqual(pe_main([str(path)]), 1)
+
+
+MINGW = "x86_64-w64-mingw32-g++"
+
+
+class MingwLinkTests(unittest.TestCase):
+    """The entrypoint's Windows link flag, on the MinGW the template image uses."""
+
+    def _link(self, tmp: Path, name: str, flags: list[str]) -> bytes:
+        out = tmp / name
+        subprocess.run([MINGW, "-O2", str(tmp / "a.cpp"), "-o", str(out), *flags], check=True)
+        return out.read_bytes()
+
+    def test_no_insert_timestamp_makes_two_links_identical(self) -> None:
+        required = [c for c in os.environ.get("FORTRESSGD_REQUIRE_COMPILERS", "").split(",") if c]
+        if shutil.which(MINGW) is None:
+            self.assertNotIn(MINGW, required, "FORTRESSGD_REQUIRE_COMPILERS names compilers that are not on PATH")
+            self.skipTest("MinGW is not on PATH")
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = Path(raw)
+            (tmp / "a.cpp").write_text("int main() { return 0; }\n", encoding="utf-8")
+            # Control: without the flag, ld writes the link time into the header.
+            stamped = self._link(tmp, "stamped.exe", [])
+            self.assertNotEqual(pe_timestamp(stamped), 0)
+            flag = ["-Wl,--no-insert-timestamp"]
+            first = self._link(tmp, "first.exe", flag)
+            time.sleep(1.1)
+            second = self._link(tmp, "second.exe", flag)
+            self.assertEqual(pe_timestamp(first), 0)
+            self.assertEqual(first, second)
 
 
 class ToolchainTests(unittest.TestCase):

@@ -28,6 +28,8 @@ on:
       - "fortressgd/core/templates.py"
       - "testdata/**"
       - "tests/cross_build.py"
+      - "tests/pe_timestamp.py"
+      - "fortressgd/core/patches.py"
       - "tests/test_unpackers.py"
       - "tests/nameless_check.py"
       - "fortressgd/core/string_table.py"
