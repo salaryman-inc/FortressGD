@@ -1,0 +1,10 @@
+; Engine configuration file.
+; An autoload reached through a node path literal in a script keeps its name.
+config_version=5
+
+[application]
+run/main_scene="res://main.tscn"
+
+[autoload]
+
+GameState="*res://game_state.gd"

@@ -26,6 +26,9 @@ KEEP_ANNOTATION = "fortressgd:keep"
 MANGLE_INFO = "fortressgd-mangle-v2"
 MANGLE_KEY_INFO = b"fortressgd.mangle.key.v1"
 RESERVED_JSON_NAME = "mangle_reserved.json"
+# Every engine class member (tests/engine_members.py): bare names in scripts can
+# refer to them, so a user declaration with the same name is never renamed.
+ENGINE_MEMBERS_JSON_NAME = "engine_members.json"
 MAP_SUFFIX = ".fortressgd.map.json"
 # Source maps live in the project, outside every export folder, so uploading a
 # build cannot publish them. The leading dot and .gdignore keep Godot out.
@@ -77,7 +80,8 @@ def reserved_json_path() -> Path:
 
 
 @lru_cache(maxsize=1)
-def reserved_names() -> frozenset[str]:
+def base_reserved_names() -> frozenset[str]:
+    """Keywords, lifecycle callbacks and global engine names (mangle_reserved.json)."""
     data = json.loads(reserved_json_path().read_text(encoding="utf-8"))
     names: set[str] = set()
     for key in ("keywords", "lifecycle", "engine"):
@@ -86,6 +90,22 @@ def reserved_names() -> frozenset[str]:
             raise ValueError("{0}: {1} must be an array of strings".format(reserved_json_path(), key))
         names.update(raw)
     return frozenset(names)
+
+
+@lru_cache(maxsize=1)
+def engine_member_names() -> frozenset[str]:
+    """Every engine class member (engine_members.json, tests/engine_members.py)."""
+    members_path = plugin_source_dir() / ENGINE_MEMBERS_JSON_NAME
+    members = json.loads(members_path.read_text(encoding="utf-8")).get("names")
+    if not isinstance(members, list) or not all(isinstance(x, str) for x in members):
+        raise ValueError("{0}: names must be an array of strings".format(members_path))
+    return frozenset(members)
+
+
+@lru_cache(maxsize=1)
+def reserved_names() -> frozenset[str]:
+    """Names the mangler never renames."""
+    return base_reserved_names() | engine_member_names()
 
 
 def derive_mangle_key(secret: bytes) -> str:
@@ -278,16 +298,26 @@ def find_unsafe_calls(source: str, filename: str = "<gdscript>") -> list[UnsafeC
     return hits
 
 
-def collect_user_identifiers(source: str, skipped: dict[str, set[str]] | None = None) -> set[str]:
+def collect_user_identifiers(
+    source: str,
+    skipped: dict[str, set[str]] | None = None,
+    *,
+    include_exports: bool = False,
+    reserved: frozenset[str] | None = None,
+) -> set[str]:
     """Names this script declares that the mangler may rename.
 
     When ``skipped`` is given, declared names left out are recorded there with
     the reason (``class_name``, ``@export``, ``fortressgd:keep``); engine and
-    lifecycle names are not recorded.
+    lifecycle names are not recorded. ``include_exports``: ``@export`` variables
+    are candidates too, because the scene rewrite (#34) renames their values in
+    scenes and resources. ``reserved``: names never collected (default
+    ``reserved_names()``).
     """
     tokens = tokenize(source)
     keep_same, keep_only, nonempty = _keep_maps(tokens)
-    reserved = reserved_names()
+    if reserved is None:
+        reserved = reserved_names()
     user: set[str] = set()
     class_names: set[str] = set()
     i = 0
@@ -321,7 +351,9 @@ def collect_user_identifiers(source: str, skipped: dict[str, set[str]] | None = 
                     tokens[j].line, keep_same, keep_only, nonempty
                 )
                 # Scenes store @export values under the property's original name.
-                exported = tok.value == "var" and _has_export_annotation(tokens, i)
+                exported = (
+                    not include_exports and tok.value == "var" and _has_export_annotation(tokens, i)
+                )
                 if name not in reserved and name not in class_names and not name_kept and not exported:
                     user.add(name)
                 elif skipped is not None and name not in reserved and name not in class_names:
@@ -412,12 +444,17 @@ def mangle_scripts(
     mangle_key: str,
     rename: bool = True,
     exclude: Iterable[str] = frozenset(),
+    include_exports: bool = False,
+    extra: Iterable[str] = frozenset(),
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Transform GDScript sources. ``files`` maps relative path → source text.
 
     Raises MangleError on unmarked ``call("…")`` / ``rpc("…")`` / ``set("…")``.
     When ``rename`` is false, identifiers are left unchanged (no strip either).
     ``exclude`` names are never renamed (e.g. collect_resource_reference_names).
+    ``include_exports`` and ``extra`` (names declared outside scripts, such as
+    autoloads) are for the scene rewrite (#34, core/scene_rewrite.py), which
+    renames those names in resources too.
     """
     if not rename:
         return dict(files), {}
@@ -428,9 +465,9 @@ def mangle_scripts(
     if hits:
         raise MangleError(_format_unsafe(hits))
 
-    user: set[str] = set()
+    user: set[str] = set(extra) - reserved_names()
     for source in files.values():
-        user |= collect_user_identifiers(source)
+        user |= collect_user_identifiers(source, include_exports=include_exports)
     # A name is renamed everywhere or nowhere. Drop every name that something
     # may reference in a way the rewrite cannot follow.
     user -= set(exclude)

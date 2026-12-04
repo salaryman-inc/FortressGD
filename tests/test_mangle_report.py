@@ -18,6 +18,7 @@ from fortressgd.core.mangle import (
 from fortressgd.core.mangle_report import (
     ADDON,
     CLASS_NAME,
+    ENGINE,
     EXPORT,
     FOREIGN,
     KEEP,
@@ -97,7 +98,9 @@ class MangleReportAnalysisTests(unittest.TestCase):
             self.assertEqual(kept["greeting"], {FOREIGN: ["player.gd"]})
             self.assertEqual(kept["combo_finished"], {STRING: ["player.gd"]})
             self.assertEqual(kept["patrol_radius"], {ADDON: ["addons/helper/helper.gd"]})
-            for name in ("hit_points", "secret_combo", "take_damage", "talk", "amount", "npc"):
+            # amount is also a member of engine classes (CPUParticles2D.amount).
+            self.assertEqual(kept["amount"], {ENGINE: ["player.gd"]})
+            for name in ("hit_points", "secret_combo", "take_damage", "talk", "npc"):
                 with self.subTest(name=name):
                     self.assertIn(name, report.renamed)
                     self.assertNotIn(name, kept)
@@ -130,7 +133,7 @@ class MangleReportCliTests(unittest.TestCase):
             self.assertFalse((root / ".fortressgd.secret").exists())
             text = run_fortressgd("mangle-report", cwd=root, env=env)
             self.assertEqual(text.returncode, 0, text.stdout + text.stderr)
-            self.assertIn("kept readable: 7 name(s)", text.stdout)
+            self.assertIn("kept readable: 8 name(s)", text.stdout)
             self.assertIn(SCENE, text.stdout)
             self.assertIn("_on_door_opened  (main.tscn)", text.stdout)
             data = run_fortressgd("mangle-report", "--json", cwd=root, env=env)

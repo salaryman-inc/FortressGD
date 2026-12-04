@@ -1,0 +1,10 @@
+[gd_resource type="Animation" format=3]
+
+[resource]
+resource_name = "blink"
+tracks/0/type = "value"
+tracks/0/path = NodePath(".:glow")
+tracks/0/keys = {
+"times": PackedFloat32Array(0),
+"values": [1.0]
+}

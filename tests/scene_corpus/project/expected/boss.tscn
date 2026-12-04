@@ -1,0 +1,7 @@
+[gd_scene load_steps=2 format=3 uid="uid://bbossfixture"]
+
+[ext_resource type="PackedScene" uid="uid://bplayerfixture" path="res://player.tscn" id="1_player"]
+
+[node name="Boss" instance=ExtResource("1_player")]
+_f1d4110a180 = 99.0
+_f64d7bd242f = 50

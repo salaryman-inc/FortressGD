@@ -33,6 +33,11 @@ Environment switches (set by the test before running `fortressgd export`):
   A listed shader (.gdshader, .gdshaderinc) that exists in the project is packed
   with its contents on disk at export time, encrypted with the pack key, as Godot
   packs shader text under the "*" encryption filter export sets.
+- FGD_STUB_RESOURCES=1: a listed text scene or resource (.tscn, .tres,
+  project.godot) that exists in the project is packed with its contents on disk
+  at export time, encrypted with the pack key, so a scene rewrite (#34) shows in
+  the pack. With FGD_STUB_STALE_DIR, contents come from that folder instead (a
+  stale converted scene Godot packed from its cache).
 - FGD_STUB_SIBLING=1: write a pack-less executable at the output path and the
   pack next to it as <stem>.pck (non-embedded Linux/Windows export).
 - FGD_STUB_NO_ARTIFACT=1: write nothing.
@@ -139,6 +144,14 @@ def build_pack(root: Path, files: list[str]) -> bytes:
     key = bytes.fromhex(env_key) if env_key else dialect_key_for_secret(secret, tag, key_epoch=epoch)
     contents = {f: encrypt_fae_directory((root / f).read_bytes(), key, bytes(16)) for f in shaders}
     file_flags = {f: PACK_FILE_ENCRYPTED for f in shaders}
+    if os.environ.get("FGD_STUB_RESOURCES") == "1":
+        stale = os.environ.get("FGD_STUB_STALE_DIR", "")
+        source = Path(stale) if stale else root
+        for f in files:
+            if f.lower().endswith((".tscn", ".tres")) or f == "project.godot":
+                if (source / f).is_file():
+                    contents[f] = encrypt_fae_directory((source / f).read_bytes(), key, bytes(16))
+                    file_flags[f] = PACK_FILE_ENCRYPTED
     if os.environ.get("FGD_STUB_GDSC") == "1":
         nameless = (
             os.environ.get(NAMELESS_ENV) == "1"

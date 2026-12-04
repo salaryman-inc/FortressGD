@@ -1,0 +1,7 @@
+; Engine configuration file.
+; A game @export shares its name with an engine property (CharacterBody2D.velocity)
+; that another script uses by bare name: the name must stay.
+config_version=5
+
+[application]
+run/main_scene="res://main.tscn"

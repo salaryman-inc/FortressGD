@@ -10,6 +10,7 @@ mangle_scripts = true
 minify_shaders = false       # opt-in; strips comments and spacing from shaders
 nameless_bytecode = false    # opt-in
 plain_strings = []           # with encrypt_strings: literals left as plain text
+rewrite_scenes = false       # opt-in; with mangle_scripts, also renames names scenes reference
 sign_packs = false           # opt-in; rebuild templates after turning it on
 verify_on_export = true
 

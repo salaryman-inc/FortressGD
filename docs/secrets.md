@@ -48,7 +48,7 @@ Rotation (below) replaces everything the secret derives. To limit what one extra
 2. Rebuild templates (`fortressgd templates build`, or the Action with `key_epoch: "N"`). Their names gain `-eN`.
 3. Export and ship as usual.
 
-Only the pack AES key changes. The secret, `secret_hash`, mangled names, the pack format and the signing key stay the same, so CI secrets need no update and source maps stay comparable. Packs made for one epoch do not load in templates for another: a patch or DLC pack must use the epoch of the game it is loaded into. Keep old epochs' templates if you still build patches for those releases.
+Only the pack AES key changes. The secret, `secret_hash`, mangled names, the pack format and the signing key stay the same, so CI secrets need no update and source maps stay comparable. Which names are mangled also depends on the FortressGD version (a release can reserve more engine names), so build patch and DLC scripts with the version that built the game. Packs made for one epoch do not load in templates for another: a patch or DLC pack must use the epoch of the game it is loaded into. Keep old epochs' templates if you still build patches for those releases.
 
 ## Rotation runbook
 

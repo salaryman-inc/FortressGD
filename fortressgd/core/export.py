@@ -15,6 +15,7 @@ from fortressgd.core.errors import NEXT_DOCTOR, NEXT_EXPORT, NEXT_INIT, UserErro
 from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.ini import upsert_ini_key  # noqa: F401  (also re-exported for callers)
 from fortressgd.core.kdf import aes_key_hex, secret_hash
+from fortressgd.core.scene_rewrite import mangle_with_scenes
 from fortressgd.core.mangle import (
     binary_resource_paths,
     collect_resource_reference_names,
@@ -309,6 +310,44 @@ def load_project_config(project_root: Path) -> dict[str, Any]:
 def _production_dialect(cfg: dict[str, Any]) -> bool:
     production = cfg.get("production") or {}
     return bool(production.get("dialect", False))
+
+
+def _production_rewrite_scenes(cfg: dict[str, Any]) -> bool:
+    production = cfg.get("production") or {}
+    return bool(production.get("rewrite_scenes", False))
+
+
+def _require_scene_names_renamed(
+    pack_file: Path,
+    *,
+    use_dialect: bool,
+    secret: bytes,
+    godot_tag: str,
+    key_epoch: int,
+    renamed: list[str],
+) -> None:
+    """Fail when a packed scene, resource or project.binary still holds a name the
+    mangler renamed (rewrite_scenes, #34): Godot packed a stale converted scene,
+    or the rewrite missed a reference. With verify_on_export off; otherwise
+    verify_with_config runs the same check."""
+    from fortressgd.core.pack_dialect import dialect_params_for_secret, read_dialect_listing
+    from fortressgd.core.verify import read_stock_listing, scene_name_problems
+
+    data = pack_file.read_bytes()
+    magic, perm, aes_key = dialect_params_for_secret(secret, godot_tag, key_epoch=key_epoch)
+    if use_dialect:
+        listing = read_dialect_listing(data, magic=magic, perm=perm, aes_key=aes_key, source=str(pack_file))
+    else:
+        listing = read_stock_listing(
+            data, secret=secret, godot_tag=godot_tag, source=str(pack_file), key_epoch=key_epoch
+        )
+    problems = scene_name_problems(data, listing, aes_key, renamed)
+    if problems:
+        raise UserError(
+            "rewrite_scenes: renamed names are still in packed scenes or resources "
+            "(the game would break): {0}".format("; ".join(problems)),
+            NEXT_EXPORT,
+        )
 
 
 def _production_mangle(cfg: dict[str, Any]) -> bool:
@@ -651,6 +690,16 @@ def export_preset(
         child_env["XDG_CACHE_HOME"] = str(editor_cache_home(binary, cache))
 
     mangle_on = _production_mangle(cfg)
+    rewrite_scenes = _production_rewrite_scenes(cfg)
+    if rewrite_scenes and not mangle_on:
+        raise UserError(
+            "[production].rewrite_scenes needs mangle_scripts = true: it renames the names "
+            "scenes reference, which only the mangler does",
+            NEXT_DOCTOR,
+        )
+    if rewrite_scenes and mangle_on and str(out_path or export_path).lower().endswith(".zip"):
+        # The scene check reads the packed scenes; refuse before Godot runs.
+        raise UserError("rewrite_scenes does not support .zip exports yet; export a .pck", NEXT_EXPORT)
     # Shaders ship as text; with minify_shaders they ship without comments or
     # spacing (#32). Rewritten on disk for Godot's run and restored after it, as
     # the mangled scripts are. Read and checked here, before the mangler writes
@@ -671,19 +720,41 @@ def export_preset(
         }
         # The mangler reads text with \n line ends, as read_text would give it.
         sources = {rel: _text_lf(raw, rel) for rel, raw in raw_sources.items()}
-        mangled_sources, identifier_map = mangle_scripts(
-            sources,
-            mangle_key=derive_mangle_key(secret),
-            rename=True,
-            exclude=collect_resource_reference_names(root)
-            | collect_scan_only_names(
-                addon.read_text(encoding="utf-8") for addon in iter_scan_only_gdscript_files(root)
-            ),
+        addon_names = collect_scan_only_names(
+            addon.read_text(encoding="utf-8") for addon in iter_scan_only_gdscript_files(root)
         )
-        warnings.extend(
-            "cannot scan binary resource {0} for mangled names".format(rel)
-            for rel in binary_resource_paths(root)
+        if rewrite_scenes:
+            # #34: names scenes reference are renamed too where the reference can be
+            # followed, and the scenes, resources and project.godot are rewritten to
+            # match (core/scene_rewrite.py). Planned before anything is written.
+            mangled_sources, identifier_map, resource_rewrites = mangle_with_scenes(
+                root, sources, mangle_key=derive_mangle_key(secret), exclude=addon_names
+            )
+            for rel, (before, after) in resource_rewrites.items():
+                rewrites[root / rel] = (before, after)
+        else:
+            mangled_sources, identifier_map = mangle_scripts(
+                sources,
+                mangle_key=derive_mangle_key(secret),
+                rename=True,
+                exclude=collect_resource_reference_names(root) | addon_names,
+            )
+            warnings.extend(
+                "cannot scan binary resource {0} for mangled names".format(rel)
+                for rel in binary_resource_paths(root)
+            )
+        extensions = sorted(
+            p.resolve().relative_to(root).as_posix()
+            for p in root.rglob("*.gdextension")
+            if ".godot" not in p.relative_to(root).parts
         )
+        if extensions:
+            warnings.append(
+                "GDExtension classes are not in the mangler's reserved engine names ({0}): a "
+                "name your scripts declare that is also a member of an extension class is renamed "
+                "everywhere, bare uses of that member included; mark such names "
+                "## fortressgd:keep".format(", ".join(extensions))
+            )
         for rel, text in mangled_sources.items():
             if text != sources[rel]:
                 rewrites[root / rel] = (raw_sources[rel], text.encode("utf-8"))
@@ -786,13 +857,23 @@ def export_preset(
             binary=binary,
             plain_strings=plain_strings,
         )
+    if rewrite_scenes and mangle_on and not _production_verify_on_export(cfg):
+        # With verify_on_export, verify_with_config below runs the same check.
+        _require_scene_names_renamed(
+            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
+            use_dialect=use_dialect,
+            secret=secret,
+            godot_tag=godot_ver,
+            key_epoch=epoch,
+            renamed=sorted(identifier_map),
+        )
     mangle_summary = ""
     if mangle_on:
         from fortressgd.core.mangle_report import analyze_project, summary_line
 
         written = write_export_source_map(root, artifact, secrethash, identifier_map)
         map_file = str(written)
-        mangle_summary = summary_line(analyze_project(root))
+        mangle_summary = summary_line(analyze_project(root, rewrite_scenes=rewrite_scenes))
 
     if sign_packs:
         if artifact.suffix.lower() == ".zip":
@@ -820,7 +901,9 @@ def export_preset(
             if artifact != target and artifact.is_file() and artifact.suffix.lower() != ".pck"
             else None
         )
-        verify_line = format_verify_ok(verify_with_config(target, cfg, secret, executable=executable))
+        verify_line = format_verify_ok(
+            verify_with_config(target, cfg, secret, executable=executable, identifier_map=identifier_map)
+        )
 
     return {
         "preset": preset_name,
@@ -835,6 +918,7 @@ def export_preset(
         "encrypt_strings": "1" if strings_on else "0",
         "export_mode": "export-pack" if use_dialect else "export-release",
         "mangle_scripts": "1" if mangle_on else "0",
+        "rewrite_scenes": "1" if rewrite_scenes and mangle_on else "0",
         "minify_shaders": "1" if minify_on else "0",
         "shaders_minified": len(shader_rewrites),
         "source_map": map_file,

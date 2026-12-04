@@ -1,0 +1,2 @@
+bullet velocity (10.0, 0.0) spin 2.0
+player velocity (50.0, 0.0)

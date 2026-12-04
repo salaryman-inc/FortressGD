@@ -1,0 +1,1 @@
+cannot scan compressed binary resource level.scn for scene references; save it as text (.tscn/.tres), or turn off Editor Settings > filesystem/on_save/compress_binary_resources and save it again (addon files too), or turn off rewrite_scenes

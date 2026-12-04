@@ -1,0 +1,14 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://bullet.gd" id="1"]
+[ext_resource type="Script" path="res://player.gd" id="2"]
+
+[node name="Main" type="Node2D"]
+
+[node name="Bullet" type="Area2D" parent="."]
+script = ExtResource("1")
+velocity = Vector2(10, 0)
+spin = 2.0
+
+[node name="Player" type="CharacterBody2D" parent="."]
+script = ExtResource("2")

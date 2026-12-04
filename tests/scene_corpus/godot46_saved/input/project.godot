@@ -1,0 +1,9 @@
+; Engine configuration file.
+; main.tscn was saved by Godot 4.6.2 from a scene built in code: one
+; `libraries/<name>` key per animation library, unique_id on nodes, a
+; connection with binds, typed and ranged @export vars, and an @export inherited
+; through extends "res://base.gd".
+config_version=5
+
+[application]
+run/main_scene="res://main.tscn"

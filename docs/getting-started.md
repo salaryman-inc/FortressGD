@@ -89,6 +89,8 @@ With `[production].dialect = true` (the example default), `fortressgd export` dr
 
 With `[production].mangle_scripts = true`, `fortressgd export` (and the editor plugin) strip comments / `assert` / `print_debug` / `breakpoint` and rename user identifiers. Unmarked `call("name")` / `rpc("name")` / `set("prop")` fail the export. The source map (`*.fortressgd.map.json`) is written to `.fortressgd/maps/` in the project, never packed and never next to the artifact; keep it out of git and out of anything you publish. See `docs/agent-rules.md`.
 
+Names that scenes, resources and `project.godot` mention stay readable. With `[production].rewrite_scenes = true` (CLI exports only), `fortressgd export` renames them too wherever it can trace the reference to a script, rewrites those files for Godot's run and puts them back afterwards. Run `fortressgd mangle-report` to see what stays. See DESIGN.md §9.2.
+
 Shaders ship as text, because Godot compiles them at runtime, and `verify` fails on a packed shader that still has a comment. With `[production].minify_shaders = true` the export packs them without comments, indentation or needless spaces; your files are not changed. See DESIGN.md §9.1.
 
 A debugger can still dump decrypted resources from a running client; see `THREAT_MODEL.md`.
