@@ -23,6 +23,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.pack_dialect import PACK_PARAMS_ENV, format_pack_params, parse_pack_params
 from fortressgd.core.templates import (
     build_editor,
@@ -76,6 +77,22 @@ int fgd_key_byte(int shard, int i);
 int fgd_requires_signature();
 
 int main(int argc, char **argv) {
+#ifdef FORTRESSGD_NAMELESS_EXPORT
+	if (argc > 1 && strcmp(argv[1], "nameless") == 0) {
+		printf("%d\n", fortressgd_nameless_export() ? 1 : 0);
+		return 0;
+	}
+	if (argc > 1 && strcmp(argv[1], "parse-nameless") == 0) {
+		// One line per stdin line: 1 if the editor accepts it, else 0.
+		static char line[256];
+		while (fgets(line, sizeof(line), stdin)) {
+			line[strcspn(line, "\n")] = 0;
+			bool on;
+			printf("%d\n", fortressgd_parse_nameless(line, &on) == 0 ? 1 : 0);
+		}
+		return 0;
+	}
+#endif
 	if (argc > 1 && strcmp(argv[1], "parse") == 0) {
 		// One line per stdin line: 1 if the editor accepts it, else 0.
 		static char line[256];
@@ -118,6 +135,11 @@ MALFORMED = [
     " 1:9f3c1a77:2013",
     "1:9f3c1a77:2013 ",
 ]
+
+
+# FORTRESSGD_NAMELESS values (#73): accepted ones, and how the editor reads them.
+NAMELESS_VALUES = {None: 0, "": 0, "0": 0, "1": 1}
+NAMELESS_MALFORMED = ["2", "10", "01", "true", "yes", " 1", "1 ", "-1"]
 
 
 def _secrets(n: int = 64) -> list[bytes]:
@@ -166,14 +188,18 @@ class EditorHeaderTests(unittest.TestCase):
         shutil.copy2(HEADER, work / "dialect.gen.h")
         (work / "use.cpp").write_text(_USE, encoding="utf-8")
         (work / "main.cpp").write_text(_MAIN, encoding="utf-8")
+        # binaries: as the shared editor is built (FORTRESSGD_NAMELESS_EXPORT);
+        # plain: without that define, as a check that only it reads FORTRESSGD_NAMELESS.
         cls.binaries = {}
+        cls.plain = {}
         for cxx in _compilers():
-            exe = work / "editor-{0}".format(cxx.replace("+", "p"))
-            subprocess.run(
-                [cxx, "-std=c++17", "-O2", "-Wall", "-Werror", "-I", str(work), "use.cpp", "main.cpp", "-o", str(exe)],
-                cwd=work, check=True, capture_output=True, timeout=120,
-            )
-            cls.binaries[cxx] = exe
+            for defines, out in ((["-DFORTRESSGD_NAMELESS_EXPORT"], cls.binaries), ([], cls.plain)):
+                exe = work / "editor-{0}{1}".format(cxx.replace("+", "p"), "-nameless" if defines else "")
+                subprocess.run(
+                    [cxx, "-std=c++17", "-O2", "-Wall", "-Werror", *defines, "-I", str(work), "use.cpp", "main.cpp", "-o", str(exe)],
+                    cwd=work, check=True, capture_output=True, timeout=120,
+                )
+                out[cxx] = exe
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -183,10 +209,14 @@ class EditorHeaderTests(unittest.TestCase):
         if not self.binaries:
             self.skipTest("no C++ compiler on PATH")
 
-    def _run(self, exe: Path, value: str | None, *args: str, stdin: str | None = None) -> subprocess.CompletedProcess:
-        env = {k: v for k, v in os.environ.items() if k != PACK_PARAMS_ENV}
+    def _run(
+        self, exe: Path, value: str | None, *args: str, stdin: str | None = None, nameless: str | None = None
+    ) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in (PACK_PARAMS_ENV, NAMELESS_ENV)}
         if value is not None:
             env[PACK_PARAMS_ENV] = value
+        if nameless is not None:
+            env[NAMELESS_ENV] = nameless
         return subprocess.run([str(exe), *args], env=env, input=stdin, capture_output=True, text=True, timeout=30)
 
     def test_unset_and_empty_read_and_write_stock_packs(self) -> None:
@@ -219,6 +249,40 @@ class EditorHeaderTests(unittest.TestCase):
                     self.assertEqual(run.returncode, 2)
                     self.assertEqual(run.stdout, "")
                     self.assertIn(PACK_PARAMS_ENV + " is malformed", run.stderr)
+
+    def test_nameless_is_off_unless_the_export_sets_it(self) -> None:
+        for cxx, exe in self.binaries.items():
+            for value, expected in NAMELESS_VALUES.items():
+                with self.subTest(compiler=cxx, value=value):
+                    run = self._run(exe, None, "nameless", nameless=value)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stdout.split(), [str(expected)])
+                    # The pack parameters are read as before.
+                    run = self._run(exe, None, nameless=value)
+                    self.assertEqual(run.stdout.split()[:2], ["{0:08x}".format(STOCK_PACK_MAGIC), "0123"])
+
+    def test_malformed_nameless_stops_the_editor_before_any_bytecode(self) -> None:
+        for cxx, exe in self.binaries.items():
+            for value in NAMELESS_MALFORMED:
+                with self.subTest(compiler=cxx, value=value):
+                    run = self._run(exe, None, "nameless", nameless=value)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertEqual(run.stdout, "")
+                    self.assertIn(NAMELESS_ENV + " is malformed", run.stderr)
+                    run = self._run(exe, None, "parse-nameless", stdin=value + "\n")
+                    self.assertEqual(run.stdout.split(), ["0"])
+
+    def test_only_an_editor_built_for_it_reads_nameless(self) -> None:
+        # entrypoint.sh checks for the variable's name in the editor binary to prove
+        # that FORTRESSGD_NAMELESS_EXPORT reached the compiler. That holds only if
+        # the name is absent without the define.
+        for cxx in self.binaries:
+            with self.subTest(compiler=cxx):
+                self.assertIn(NAMELESS_ENV.encode(), self.binaries[cxx].read_bytes())
+                self.assertNotIn(NAMELESS_ENV.encode(), self.plain[cxx].read_bytes())
+                self.assertIn(PACK_PARAMS_ENV.encode(), self.plain[cxx].read_bytes())
+                run = self._run(self.plain[cxx], None, nameless="malformed")
+                self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_cpp_and_python_parsers_accept_the_same_strings(self) -> None:
         good = [format_pack_params(derive_pack_magic(s, "4.6.2"), derive_index_perm(s, "4.6.2")) for s in _secrets(8)]
@@ -334,8 +398,10 @@ class EditorEntrypointTests(unittest.TestCase):
         code = "\n".join(line for line in entry.splitlines() if not line.lstrip().startswith("#"))
         editor_scons = next(line for line in code.splitlines() if "target=editor" in line)
         self.assertNotIn("production=yes", editor_scons)
-        self.assertIn('FGD_DEFINES="FORTRESSGD_DIALECT"', code)
+        # The dialect hooks and the nameless save path (#73); no load-side defines.
+        self.assertIn('FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT"', code)
         self.assertIn('grep -aqF "FORTRESSGD_PACK_PARAMS" "$BIN"', code)
+        self.assertIn('grep -aqF "FORTRESSGD_NAMELESS" "$BIN"', code)
 
 
 # Runs the shipped entrypoint on the host in place of `docker run`, with the

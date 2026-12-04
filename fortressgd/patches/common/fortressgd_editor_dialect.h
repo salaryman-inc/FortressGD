@@ -19,7 +19,17 @@
  *
  * Unset or empty: stock magic and field order, so the editor reads and writes
  * stock packs. Set but malformed: the editor exits with status 2 at startup,
- * before it opens a project, so it never writes a pack with the wrong values. */
+ * before it opens a project, so it never writes a pack with the wrong values.
+ *
+ * With [production].nameless_bytecode = true, `fortressgd export` also sets
+ *
+ *     FORTRESSGD_NAMELESS=1
+ *
+ * for that export, and the editor writes GDScript bytecode without the stock
+ * identifier and line tables (0003-nameless-bytecode.patch, compiled in with
+ * FORTRESSGD_NAMELESS_EXPORT). Unset, empty or 0: stock bytecode, so a project
+ * that did not opt in gets the stock tables from the same editor. Anything else:
+ * exit with status 2 at startup, as above. */
 
 #ifndef FORTRESSGD_DIALECT_GEN_H
 #define FORTRESSGD_DIALECT_GEN_H
@@ -112,10 +122,47 @@ inline const FortressgdPackParams &fortressgd_pack_params() {
 	return params;
 }
 
-/* Every file that includes this header checks the variable during static
- * initialisation, so a malformed value stops the editor before main(). The parse
- * itself runs once. */
+#define FORTRESSGD_NAMELESS_ENV "FORTRESSGD_NAMELESS"
+
+/* Parses FORTRESSGD_NAMELESS. Returns 0 and sets r_on, or returns 1 and leaves
+ * r_on false. */
+inline int fortressgd_parse_nameless(const char *p_text, bool *r_on) {
+	*r_on = false;
+	if (p_text == nullptr || p_text[0] == 0) {
+		return 0;
+	}
+	if ((p_text[0] != '0' && p_text[0] != '1') || p_text[1] != 0) {
+		return 1;
+	}
+	*r_on = p_text[0] == '1';
+	return 0;
+}
+
+/* Whether this export writes nameless bytecode. Parsed once, like the pack
+ * parameters. */
+inline bool fortressgd_nameless_export() {
+	static const bool on = []() {
+		bool parsed;
+		if (fortressgd_parse_nameless(getenv(FORTRESSGD_NAMELESS_ENV), &parsed) != 0) {
+			fprintf(stderr, "FortressGD: " FORTRESSGD_NAMELESS_ENV " is malformed; refusing to write bytecode.\n");
+			fflush(stderr);
+			_Exit(2);
+		}
+		return parsed;
+	}();
+	return on;
+}
+
+/* Every file that includes this header checks the variables during static
+ * initialisation, so a malformed value stops the editor before main(). Each parse
+ * itself runs once. FORTRESSGD_NAMELESS is read only in an editor built with
+ * FORTRESSGD_NAMELESS_EXPORT, so its name is in the binary exactly when the
+ * nameless save path is: the build checks for it (entrypoint.sh). */
+#ifdef FORTRESSGD_NAMELESS_EXPORT
+[[maybe_unused]] static const bool fortressgd_pack_params_checked = (fortressgd_pack_params(), fortressgd_nameless_export(), true);
+#else
 [[maybe_unused]] static const bool fortressgd_pack_params_checked = (fortressgd_pack_params(), true);
+#endif
 
 #define FGD_PACK_MAGIC (fortressgd_pack_params().magic)
 #define FGD_INDEX_PERM (fortressgd_pack_params().perm)

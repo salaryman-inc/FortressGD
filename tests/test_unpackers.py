@@ -16,6 +16,7 @@ Inputs (docs/ci.md):
   no FortressGD protection.
 - FORTRESSGD_PROTECTED_PCK: the derived-key (dialect = false) build's pack.
 - FORTRESSGD_DIALECT_PCK: the dialect build's pack.
+- FORTRESSGD_NAMELESS_PCK: a build's pack exported with nameless_bytecode = true.
 - FORTRESSGD_UNPACKER_PROJECT: the project both were exported from, with its
   secret, so the tests know which paths and scripts the packs hold.
 """
@@ -164,8 +165,8 @@ def restock(data: bytes, listing, key: bytes | None, godot_tag: str) -> bytes:
     """The pack's files as a plain stock pack: stock magic and field order, no
     encryption, real MD5s. This is what a person holding the build's pack key (a
     runtime dump, out of scope in DESIGN.md §1.3) could hand a stock tool, so it
-    isolates what the bytecode itself gives away. The GDRE test of nameless
-    bytecode uses it once something writes nameless bytecode (#73)."""
+    isolates what the bytecode itself gives away: the GDRE test of nameless
+    bytecode (#73) runs on it."""
     from fortressgd.core.pack import PACK_FILE_ENCRYPTED
     from fortressgd.core.pack_dialect import decrypt_fae_blob
     from tests.gdpc_fixture import make_gdpc
@@ -231,6 +232,14 @@ class GdreTests(unittest.TestCase):
         log = _run([str(self.gdre), "--headless", "--recover={0}".format(pack), "--output={0}".format(out / "p")])
         return out / "p", log
 
+    def _recover_restocked(self, data: bytes, listing, key: bytes | None, godot_tag: str) -> tuple[Path, str]:
+        """--recover on the pack's files repacked as a plain stock pack (restock)."""
+        tmp = Path(tempfile.mkdtemp(prefix="restock-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        pack = tmp / "restocked.pck"
+        pack.write_bytes(restock(data, listing, key, godot_tag))
+        return self._recover(pack)
+
     # Positive controls: GDRE reads and decompiles the same project unprotected.
 
     def test_control_lists_a_vanilla_pack(self) -> None:
@@ -245,7 +254,37 @@ class GdreTests(unittest.TestCase):
         out, log = self._recover(pack)
         self.assertTrue(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
 
+    def test_control_decompiles_restocked_vanilla_bytecode(self) -> None:
+        # The control for the nameless test below: restock() itself leaves the
+        # bytecode readable.
+        pack = _input(self, "FORTRESSGD_VANILLA_PCK")
+        project = _project(self)
+        data = pack.read_bytes()
+        listing, key = _open_pack(data, None)
+        out, log = self._recover_restocked(data, listing, key, project.godot_tag)
+        self.assertEqual(_recovered(out, listing), _scripts(listing), msg=log[-4000:])
+        self.assertTrue(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
+
     # The protected builds.
+
+    def test_cannot_decompile_nameless_bytecode(self) -> None:
+        # #73: with the pack layer removed (the build's key in hand), the stock
+        # decompiler must still not turn nameless .gdc back into GDScript.
+        from tests.nameless_check import check_pack
+
+        pack = _input(self, "FORTRESSGD_NAMELESS_PCK")
+        project = _project(self)
+        data = pack.read_bytes()
+        # Fails unless every packed .gdc really is nameless, so this test cannot
+        # pass on a stock export by mistake.
+        check_pack(
+            data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
+            expect="nameless", names=[],
+        )
+        listing, key = _open_pack(data, project)
+        out, log = self._recover_restocked(data, listing, key, project.godot_tag)
+        self.assertEqual(_recovered(out, listing), [], msg="GDRE decompiled nameless bytecode:\n" + log[-4000:])
+        self.assertFalse(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
 
     def test_cannot_list_a_dialect_pack(self) -> None:
         from fortressgd.core.pack import find_gdpc_offset

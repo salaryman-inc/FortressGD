@@ -12,7 +12,13 @@ that `verify` can read, like a real export would:
 - FGD_STUB_BAKED_DIALECT=1: a patched editor built for this project, which
   ignores FORTRESSGD_PACK_PARAMS and uses the project's own values.
 - FGD_STUB_IGNORE_PARAMS=1: an official editor, which ignores the variable and
-  writes a stock pack.
+  writes a stock pack. It also ignores FORTRESSGD_NAMELESS.
+
+With FGD_STUB_GDSC=1, each packed .gdc gets a real GDScript token buffer,
+encrypted with the pack key as Godot encrypts it. It is nameless when
+FORTRESSGD_NAMELESS=1, as the shared editor writes it (#73), unless the stub
+plays an editor that ignores that variable: FGD_STUB_IGNORE_PARAMS=1, or
+FGD_STUB_IGNORE_NAMELESS=1 for a shared editor built before #73.
 
 Environment switches (set by the test before running `fortressgd export`):
 
@@ -34,6 +40,7 @@ import sys
 from pathlib import Path
 
 from fortressgd.core.config import key_epoch, load_path
+from fortressgd.core.gdc import NAMELESS_ENV, encode_gdsc
 from fortressgd.core.pack import PACK_DIR_ENCRYPTED, PACK_FILE_ENCRYPTED
 from fortressgd.core.pack_dialect import (
     PACK_PARAMS_ENV,
@@ -72,6 +79,19 @@ def build_pack(root: Path, files: list[str]) -> bytes:
     key = bytes.fromhex(env_key) if env_key else dialect_key_for_secret(secret, tag, key_epoch=epoch)
     contents = {f: encrypt_fae_directory((root / f).read_bytes(), key, bytes(16)) for f in shaders}
     file_flags = {f: PACK_FILE_ENCRYPTED for f in shaders}
+    if os.environ.get("FGD_STUB_GDSC") == "1":
+        nameless = (
+            os.environ.get(NAMELESS_ENV) == "1"
+            and os.environ.get("FGD_STUB_IGNORE_PARAMS") != "1"
+            and os.environ.get("FGD_STUB_IGNORE_NAMELESS") != "1"
+        )
+        for f in files:
+            if f.lower().endswith(".gdc"):
+                body = encode_gdsc(
+                    ["health", "attack"], nameless=nameless, token_line_count=2, token_count=2
+                )
+                contents[f] = encrypt_fae_directory(body, key, bytes(16))
+                file_flags[f] = PACK_FILE_ENCRYPTED
     if (cfg.get("production") or {}).get("dialect", False):
         if os.environ.get("FGD_STUB_BAKED_DIALECT") == "1":
             magic, perm, _derived = dialect_params_for_secret(secret, tag, key_epoch=epoch)

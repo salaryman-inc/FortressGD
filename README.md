@@ -48,9 +48,8 @@ Start with leak checks on the official editor — no Docker, no custom templates
 
 **Nameless bytecode** (off by default)
 
-- Packed `.gdc` omits stock identifier/line tables; runtime names live in an `FGDN` trailer
-- `verify` fails if those debug tables are still present
-- **Known gap ([#73](https://github.com/salaryman-inc/FortressGD/issues/73)):** no FortressGD export writes nameless bytecode yet. The patch is compiled into templates, which can load it, but not into an exporting editor. With `nameless_bytecode = true`, `verify` fails on every export.
+- Packed `.gdc` has empty stock identifier and line tables; the names and line starts the engine needs live in an `FGDN` block that stock tools do not read
+- Written by the shared FortressGD export editor, with or without the dialect; `export` and `verify` fail if the stock tables are still present
 
 **Pack signatures** (off by default)
 
@@ -290,7 +289,7 @@ See [`docs/agent-rules.md`](docs/agent-rules.md).
 
 Both stay **off** until you opt in.
 
-- `nameless_bytecode` is checked by `verify` only. Every FortressGD template can load nameless bytecode, so toggling it needs no template rebuild.
+- `nameless_bytecode` needs the shared export editor, also with `dialect = false`: `templates build --editor` once per Godot tag (Linux; elsewhere point `FORTRESSGD_EDITOR` at a patched editor). `export` sets `FORTRESSGD_NAMELESS=1` for that one run, and the editor then writes bytecode without the stock tables. With `dialect = false` it runs `--export-release` and writes the same stock-format pack the official editor would. `export` fails if the bytecode it gets back still has the tables, for example from the official editor or a shared editor built by FortressGD 0.2.0 or earlier. Every FortressGD template can load nameless bytecode, so toggling it needs no template rebuild.
 - `sign_packs` needs the signature-required template variant (its name ends in `-sig`). Rebuild templates after turning it on: `templates build` reads `sign_packs` from `.fortressgd.toml` (or pass `--require-signature`; the GitHub Action takes `sign_packs: "true"`). That template refuses packs whose index signature is missing, zeroed, or invalid, including encrypted packs. `export` signs the pack and fails if only the non-`-sig` template is cached. Encrypted sparse bundles (Godot 4.7) cannot be signed.
 
 ```toml
@@ -300,6 +299,7 @@ sign_packs = true
 ```
 
 ```bash
+fortressgd templates build --editor --godot 4.6.2      # for nameless_bytecode
 fortressgd templates build --godot 4.6.2 --platform linux
 fortressgd export --preset Linux
 fortressgd verify build/game.pck
