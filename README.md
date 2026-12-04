@@ -519,7 +519,7 @@ Build templates once per `(godot version, patchset, secret hash, platform)` and 
     FORTRESSGD_SECRET: ${{ secrets.FORTRESSGD_SECRET }}
 ```
 
-For a macOS template, run the action on a macOS runner (`runs-on: macos-26`) with `platforms: "macos"`. It installs SCons in a venv and caches the build trees (about 1.4 GB per arch), keyed by the Xcode and FortressGD inputs, so only the first run compiles Godot. Export the macOS preset on any runner from the template it caches.
+For a macOS template, run the action on a macOS runner (`runs-on: macos-26`) with `platforms: "macos"`. It installs SCons in a venv and caches the build trees (about 1.4 GB per arch), keyed by the Xcode and FortressGD inputs, so only the first run compiles Godot. Anyone who can write your repository's Actions cache could plant code in those trees; pass `cache_build_trees: "false"` to compile them on every run instead. The template cache saved on macOS does not restore on Linux: to export on a Linux runner, upload `~/.cache/fortressgd/templates` as an artifact (it holds no secret) and unpack it there.
 
 Cache key: `fgd-templates-{godot}-{patchset}-{secret_hash}-g{generator}-{platforms}-e{key_epoch}[-sig]`. Pass `key_epoch` to the Action when the project sets `[production].key_epoch`. At a release tag, the Action downloads the release's `images.lock.json`, checks its provenance with `gh attestation verify` and relinks in the pinned build images. The secret never enters the build container: `templates build` writes `fortressgd_gen.cpp` (the encoded pack key and public values) on the host and passes only that file and the public `secret_hash` to Docker.
 

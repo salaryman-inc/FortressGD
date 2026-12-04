@@ -299,9 +299,18 @@ def _build_image_lines(cfg: dict, version: str) -> list[str]:
     if production.get("dialect", True):
         lines += build_image_status(concrete_godot_tag(version), [p for p in platforms if p in DOCKER_PLATFORMS])
     if "macos" in platforms:
-        from fortressgd.core.macos import toolchain_status
+        from fortressgd.core.macos import macos_supported, macos_tags, toolchain_status
+        from fortressgd.core.patches import patch_dir_for_tag
+        from fortressgd.core.paths import patches_root
 
-        lines += toolchain_status()
+        tag = concrete_godot_tag(version)
+        if macos_supported(patch_dir_for_tag(tag, patches_root())):
+            lines += toolchain_status()
+        else:
+            lines.append(
+                "warning: platforms.build lists macos, but macOS templates are available for "
+                "Godot {0} only, not {1}".format(", ".join(macos_tags()), tag)
+            )
     return lines
 
 

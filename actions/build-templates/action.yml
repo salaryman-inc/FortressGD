@@ -19,6 +19,10 @@ inputs:
     description: "Pack key epoch to build for (match production.key_epoch). 0 is the default key."
     required: false
     default: "0"
+  cache_build_trees:
+    description: "With platforms macos: cache the compiled build trees between runs (\"true\") or compile them every run (\"false\")"
+    required: false
+    default: "true"
   scan_paths:
     description: "Extra comma-separated paths (e.g. a source-map directory) to scan for secret material before the job ends"
     required: false
@@ -125,10 +129,16 @@ runs:
         "$venv/bin/python" -m pip install --quiet "scons==4.10.1"
         echo "FGD_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
         echo "$venv/bin" >> "$GITHUB_PATH"
-        echo "tree_key=$("$venv/bin/python" -m fortressgd.core.macos tree-key --godot "$GODOT_VERSION")" >> "$GITHUB_OUTPUT"
+        key="$("$venv/bin/python" -m fortressgd.core.macos tree-key --godot "$GODOT_VERSION")"
+        printf '%s\n' "$key" | grep -Eq '^[0-9a-f]{12}$' || { echo "error: no build tree key" >&2; exit 1; }
+        echo "tree_key=$key" >> "$GITHUB_OUTPUT"
 
+    # The trees are compiled code the template links against, restored from the
+    # repository's Actions cache: anyone who can write that cache can plant
+    # objects in them (docs/ci.md). Set cache_build_trees to "false" to compile
+    # them on every run instead.
     - name: Restore the macOS build trees
-      if: contains(inputs.platforms, 'macos')
+      if: contains(inputs.platforms, 'macos') && inputs.cache_build_trees == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/fortressgd/build-trees

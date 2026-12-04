@@ -44,17 +44,28 @@ SECRET_A = bytes(range(SECRET_BYTES))
 SECRET_B = bytes(range(1, SECRET_BYTES + 1))
 
 # Compiles core/fortressgd_gen.cpp when it changed or its object is gone, as SCons
-# would; writes the object and the core archive under bin/obj, and the binary.
+# would; writes the object and the core archive under bin/obj, and the binary. The
+# build passes it only an allowlisted environment, so it takes its switches from
+# files next to it: `fail` fails a relink, `leak` leaves the generated arrays in an
+# extra file. It also records the environment it got.
 FAKE_SCONS = """#!{python}
-import hashlib, os, pathlib, sys
+import hashlib, json, os, pathlib, sys
+here = pathlib.Path({here!r})
 args = dict(a.split("=", 1) for a in sys.argv[1:] if "=" in a and not a.startswith("-"))
-with open(os.environ["FAKE_SCONS_LOG"], "a", encoding="utf-8") as fh:
+with open(here / "scons.log", "a", encoding="utf-8") as fh:
     fh.write(" ".join(sys.argv[1:]) + "\\n")
+(here / "scons-env.json").write_text(json.dumps(dict(os.environ)))
 gen = pathlib.Path("core/fortressgd_gen.cpp").read_bytes()
 placeholder = b"placeholder" in gen.lower()
-if os.environ.get("FAKE_SCONS_FAIL") == "1" and not placeholder:
+if (here / "fail").exists() and not placeholder:
     print("error: fake compile failure")
     sys.exit(1)
+if (here / "leak").exists() and not placeholder:
+    sys.path.insert(0, {root!r})
+    from fortressgd.core.macos import generated_needles
+    pathlib.Path("bin/obj/servers").mkdir(parents=True, exist_ok=True)
+    pathlib.Path("bin/obj/servers/unexpected.blob").write_bytes(
+        b"".join(n for _l, n in generated_needles(pathlib.Path("core/fortressgd_gen.cpp"))))
 arch = args["arch"]
 obj = pathlib.Path("bin/obj/core/fortressgd_gen.macos.template_release.{{0}}.o".format(arch))
 lib = pathlib.Path("bin/obj/core/libcore.macos.template_release.{{0}}.a".format(arch))
@@ -176,7 +187,7 @@ class MacTemplateBuildTests(unittest.TestCase):
         self.pset = patchset_id(template_patchset_inputs(self.tag_dir))
         bindir = self.tmp / "bin"
         bindir.mkdir()
-        _tool(bindir / "scons", FAKE_SCONS.format(python=sys.executable))
+        _tool(bindir / "scons", FAKE_SCONS.format(python=sys.executable, here=str(bindir), root=str(PKG.parent)))
         _tool(bindir / "lipo", FAKE_LIPO.format(python=sys.executable))
         _tool(bindir / "codesign", FAKE_CODESIGN.format(python=sys.executable))
         _tool(bindir / "xcrun", FAKE_XCRUN.format(python=sys.executable))
@@ -187,15 +198,18 @@ class MacTemplateBuildTests(unittest.TestCase):
         real = bindir / "scons-real"
         (bindir / "scons").rename(real)
         _tool(bindir / "scons", FAKE_SCONS_VERSION.format(real=real))
-        self.scons_log = self.tmp / "scons.log"
+        self.bindir = bindir
+        self.scons_log = bindir / "scons.log"
         self.cache = self.tmp / "cache"
         self.environ = dict(os.environ)
         for key in ("FGD_SECRET_HASH", "FGD_PATCHSET", "FGD_LTO", "FORTRESSGD_GEN_CPP", "FGD_DIALECT_ID"):
             self.environ.pop(key, None)
         self.environ.update({
             "PATH": str(bindir) + os.pathsep + os.environ.get("PATH", ""),
-            "FAKE_SCONS_LOG": str(self.scons_log),
             "GIT_TERMINAL_PROMPT": "0",
+            # Never reach the native build.
+            "FORTRESSGD_SECRET": SECRET_A.hex(),
+            "SCRIPT_AES256_ENCRYPTION_KEY": "ab" * 32,
         })
         paths = mock.patch.multiple(
             "fortressgd.core.macos",
@@ -274,22 +288,54 @@ class MacTemplateBuildTests(unittest.TestCase):
         self.assertEqual(self._scons_runs(), 8)
         self.assertEqual(again.read_bytes(), first.read_bytes())
 
-    def test_a_new_toolchain_gets_new_trees(self) -> None:
+    def test_a_new_toolchain_gets_new_trees_and_drops_the_old(self) -> None:
         self._build(SECRET_A)
         before = self._trees()
         self._build(SECRET_A, environ=dict(self.environ, FAKE_SDK="26.2"))
         after = self._trees()
-        self.assertEqual(len(after), 4)
-        self.assertTrue(set(before) < set(after))
+        # The new toolchain's trees replace the old ones.
+        self.assertEqual(len(after), 2)
+        self.assertFalse(set(before) & set(after))
 
     def test_a_failed_relink_still_removes_the_project_from_the_tree(self) -> None:
         self._build(SECRET_A)
+        (self.bindir / "fail").touch()
         with self.assertRaises(ToolError) as ctx:
-            self._build(SECRET_B, environ=dict(self.environ, FAKE_SCONS_FAIL="1"))
+            self._build(SECRET_B)
         self.assertIn("relink failed", str(ctx.exception))
         placeholder = (self.root / "common" / "fortressgd_gen_placeholder.cpp").read_bytes()
         for tree in self._trees():
             self.assertEqual((tree / "core" / "fortressgd_gen.cpp").read_bytes(), placeholder)
+
+    def test_the_build_sees_only_allowlisted_variables(self) -> None:
+        self._build(SECRET_A)
+        seen = json.loads((self.bindir / "scons-env.json").read_text())
+        for name in ("FORTRESSGD_SECRET", "SCRIPT_AES256_ENCRYPTION_KEY"):
+            self.assertNotIn(name, seen)
+        self.assertNotIn(SECRET_A.hex(), json.dumps(seen))
+        self.assertEqual(seen["FGD_PLATFORM"], "macos")
+
+    def test_generated_code_left_in_the_tree_fails_the_build_and_drops_the_tree(self) -> None:
+        self._build(SECRET_A)
+        (self.bindir / "leak").touch()
+        with self.assertRaises(ToolError) as ctx:
+            self._build(SECRET_B)
+        self.assertIn("bin/obj/servers/unexpected.blob", str(ctx.exception))
+        self.assertEqual(len(self._trees()), 1, "the leaking tree is deleted")
+
+    def test_scrub_removes_logs_and_objects_next_to_the_sources(self) -> None:
+        tree = self.tmp / "tree"
+        for rel in ("core/fortressgd_gen.cpp", "core/fortressgd_gen.macos.template_release.arm64.o",
+                    "core/libcore.macos.template_release.arm64.a", "modules/x/fortressgd_gen.o",
+                    ".fortressgd-scons.log", ".fortressgd-scons.log.plain", "bin/godot.macos.template_release.arm64",
+                    "core/io/file_access_pack.cpp", ".git/fortressgd_gen.keep"):
+            (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+            (tree / rel).write_text("x")
+        placeholder = self.root / "common" / "fortressgd_gen_placeholder.cpp"
+        macos.scrub_tree(tree, placeholder)
+        left = sorted(p.relative_to(tree).as_posix() for p in tree.rglob("*") if p.is_file())
+        self.assertEqual(left, [".git/fortressgd_gen.keep", "core/fortressgd_gen.cpp", "core/io/file_access_pack.cpp"])
+        self.assertEqual((tree / "core/fortressgd_gen.cpp").read_bytes(), placeholder.read_bytes())
 
     def test_from_source_builds_in_temporary_trees(self) -> None:
         _zip, manifest = self._build(SECRET_A, from_source=True, require_signature=True)
@@ -471,9 +517,6 @@ class MacBundleTests(unittest.TestCase):
                 MacBundle(app)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 MAC_PRESETS = """[preset.0]
 
@@ -620,6 +663,33 @@ class MacExportTests(unittest.TestCase):
                 self.assertIn(message, proc.stderr)
                 self.assertFalse((root / "godot-env.json").exists(), "Godot must not run")
 
+    def test_refuses_notarization_with_sign_packs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, sign_packs=True)
+            presets = root / "export_presets.cfg"
+            presets.write_text(presets.read_text(encoding="utf-8") + "notarization/notarization=1\n", encoding="utf-8")
+            proc = self._export(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("set Notarization to Disabled", proc.stderr)
+            self.assertFalse((root / "godot-env.json").exists(), "Godot must not run")
+
+    def test_refuses_a_godot_tag_without_macos_templates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            toml = root / ".fortressgd.toml"
+            toml.write_text(toml.read_text(encoding="utf-8").replace('godot = "4.7.2"', 'godot = "4.6.2"'), encoding="utf-8")
+            proc = self._export(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("macOS exports are protected from Godot 4.7.2", proc.stderr)
+
+    def test_an_export_that_is_not_an_app_fails_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            proc = self._export(root, FGD_STUB_MACOS="0")
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("did not produce a usable macOS app", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+
     def test_missing_template_names_the_mac_build(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp)
@@ -628,3 +698,7 @@ class MacExportTests(unittest.TestCase):
             proc = self._export(root)
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
             self.assertIn("--platform macos", proc.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

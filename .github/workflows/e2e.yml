@@ -30,6 +30,10 @@ on:
       - "fortressgd/core/macos.py"
       - "fortressgd/core/macos_bundle.py"
       - "fortressgd/core/verify.py"
+      - "fortressgd/plugin/**"
+      - "fortressgd/cli/**"
+      - "fortressgd/core/leakscan.py"
+      - "actions/build-templates/**"
       - "testdata/**"
       - "tests/cross_build.py"
       - "tests/pe_timestamp.py"
@@ -701,7 +705,7 @@ jobs:
       - name: Inspect the template
         run: |
           set -euo pipefail
-          zip="$(find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name 'godot-${{ matrix.godot }}-template_release-macos-universal-*.zip')"
+          zip="$(find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name 'godot-${{ matrix.godot }}-template_release-macos-universal-*.zip' ! -name '*-sig.zip')"
           [ "$(printf '%s\n' "$zip" | grep -c .)" = 1 ] || { echo "expected one macOS template, got: $zip"; exit 1; }
           work="$RUNNER_TEMP/inspect"
           mkdir -p "$work" && unzip -q "$zip" -d "$work"
@@ -718,9 +722,13 @@ jobs:
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
           lipo "$bin" -verify_arch x86_64 arm64
+      # sign_packs: the -sig variant, a relink in the same trees.
+      - name: Build the -sig template
+        working-directory: ${{ env.PROJ }}
+        run: fortressgd templates build --godot "${{ matrix.godot }}" --platform macos --require-signature
       # tar keeps file modes, which artifacts drop. Only the templates: the build
       # trees stay on this runner.
-      - name: Pack the built template
+      - name: Pack the built templates
         run: tar -C "$HOME/.cache/fortressgd" -cf "$RUNNER_TEMP/built-macos.tar" templates
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -736,7 +744,7 @@ jobs:
         run: |
           set -euo pipefail
           cache="$HOME/.cache/fortressgd/templates"
-          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip)"
+          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
           mv "$cache/$name" "$RUNNER_TEMP/first.zip"
           start=$(date +%s)
           fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
@@ -817,6 +825,19 @@ jobs:
               sys.exit("error: the macOS export holds a stock GDPC pack")
           PY
           echo "PCK=$pck" >> "$GITHUB_ENV"
+      # sign_packs: export turns Godot's code signing off for the run and signs
+      # the pack in the app; the -sig template refuses it unsigned.
+      - name: Export and verify with sign_packs
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          sed -i 's/^sign_packs = false/sign_packs = true/' .fortressgd.toml
+          grep -q '^sign_packs = true' .fortressgd.toml
+          out="$(fortressgd export --preset macOS 2>&1)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "without a code signature"
+          fortressgd verify build/macos/game.zip
+          cp build/macos/game.zip "$RUNNER_TEMP/macos-app/game-signed.zip"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-app-${{ matrix.godot }}
@@ -882,14 +903,19 @@ jobs:
           sys.exit(0 if "FortressGD sample project" in out else 1)
           PY
           }
+          # Both slices must run: a runner without Rosetta fails the job.
+          arch -x86_64 /usr/bin/true || { echo "error: no Rosetta on this runner; the x86_64 slice cannot run" >&2; exit 1; }
           run "$exe" --headless --quit-after 30
-          echo "arm64: the protected app runs" | tee -a "$GITHUB_STEP_SUMMARY"
-          if arch -x86_64 /usr/bin/true 2>/dev/null; then
-            run arch -x86_64 "$exe" --headless --quit-after 30
-            echo "x86_64 (Rosetta): the protected app runs" | tee -a "$GITHUB_STEP_SUMMARY"
-          else
-            echo "x86_64: not run (no Rosetta on this runner)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
+          run arch -x86_64 "$exe" --headless --quit-after 30
+          echo "arm64 and x86_64 (Rosetta): the protected app runs" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # sign_packs: no code signature from Godot, the template's ad-hoc one only.
+          ditto -x -k macos-app/game-signed.zip signed
+          sapp="$(find signed -maxdepth 1 -name '*.app' | head -n 1)"
+          sexe="$sapp/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$sapp/Contents/Info.plist")"
+          run "$sexe" --headless --quit-after 30
+          run arch -x86_64 "$sexe" --headless --quit-after 30
+          echo "sign_packs: the app with a signed pack runs on both slices without Godot's code signing" | tee -a "$GITHUB_STEP_SUMMARY"
           echo "APP=$app" >> "$GITHUB_ENV"
           echo "EXE=$exe" >> "$GITHUB_ENV"
       - name: The app refuses another project's pack

@@ -267,8 +267,9 @@ def cmd_templates_build(args: argparse.Namespace) -> int:
             platforms = [str(p) for p in listed]
         else:
             platforms = list(DEFAULT_PLATFORMS)
-        # platforms.build lists every platform the project ships; a Mac builds the
-        # macOS template and Linux or Windows hosts build the rest (DESIGN.md §18.9).
+        # platforms.build lists every platform the project ships. Only a Mac builds
+        # the macOS template, so other hosts skip it; a Mac builds the Linux and
+        # Windows ones too, in Docker (DESIGN.md §18.9).
         if "macos" in [p.strip().lower() for p in platforms] and not host_is_macos():
             platforms = [p for p in platforms if p.strip().lower() != "macos"]
             sys.stderr.write(

@@ -541,7 +541,16 @@ def _check_macos_preset(preset: dict[str, Any], sign_packs: bool) -> bool:
             "arm64): set Binary Format → Architecture to universal".format(preset.get("name"), arch),
             NEXT_EXPORT,
         )
-    return sign_packs and str(options.get("codesign/codesign", "1")).strip() != "0"
+    codesign_on = str(options.get("codesign/codesign", "1")).strip() != "0"
+    notarize_on = str(options.get("notarization/notarization", "0")).strip() != "0"
+    if sign_packs and notarize_on:
+        raise UserError(
+            'macOS preset "{0}" notarizes the app, but with sign_packs FortressGD writes the pack '
+            "signature after Godot's export, which would break the notarized code signature; set "
+            "Notarization to Disabled, then sign and notarize the exported app".format(preset.get("name")),
+            NEXT_EXPORT,
+        )
+    return sign_packs and codesign_on
 
 
 def export_preset(
@@ -604,6 +613,18 @@ def export_preset(
             NEXT_EXPORT,
         )
     platform = fgd_platform_for_preset(preset)
+    if platform == "macos":
+        from fortressgd.core.macos import macos_supported, macos_tags
+        from fortressgd.core.patches import patch_dir_for_tag
+        from fortressgd.core.paths import patches_root
+
+        if not macos_supported(patch_dir_for_tag(godot_ver, patches_root())):
+            raise UserError(
+                "macOS exports are protected from Godot {0}; this project uses {1}".format(
+                    ", ".join(macos_tags()), godot_ver
+                ),
+                NEXT_DOCTOR,
+            )
     macos_codesign_off = platform == "macos" and _check_macos_preset(preset, _production_sign_packs(cfg))
     pset = patchset_for_tag(godot_ver)
     cache = resolve_cache_dir_from_config(cfg)
@@ -862,13 +883,15 @@ def export_preset(
     if artifact and not artifact.is_absolute():
         artifact = root / artifact
     sibling = artifact.with_suffix(".pck")
-    if (out_path or export_path) and not (
-        artifact.is_file() or sibling.is_file() or (platform == "macos" and artifact.is_dir())
-    ):
+    if platform == "macos":
+        exported = artifact.is_dir() if artifact.suffix.lower() == ".app" else artifact.is_file()
+    else:
+        exported = artifact.is_file() or sibling.is_file()
+    if (out_path or export_path) and not exported:
         # The plugin deletes the artifact when it cannot filter or mangle the
         # export (Godot 4 gives it no way to fail the run), so Godot exits 0.
         detail = (proc.stderr or proc.stdout or "").strip()
-        where = str(artifact) if sibling == artifact else "{0} or {1}".format(artifact, sibling)
+        where = str(artifact) if sibling == artifact or platform == "macos" else "{0} or {1}".format(artifact, sibling)
         raise UserError(
             "godot export produced no artifact at {0}: {1}".format(
                 where, detail or "no output from Godot"
@@ -877,7 +900,20 @@ def export_preset(
         )
     # A macOS export is an app bundle; its pack and executable are checked, signed
     # and verified like a separate .pck and its executable (DESIGN.md §18.9).
-    bundle = MacBundle(artifact) if platform == "macos" else None
+    bundle = None
+    if platform == "macos":
+        import zipfile
+
+        try:
+            bundle = MacBundle(artifact)
+        except (UserError, OSError, zipfile.BadZipFile) as exc:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            raise UserError(
+                "godot export did not produce a usable macOS app at {0}: {1}{2}".format(
+                    artifact, exc, "\nGodot said:\n" + detail[-2000:] if detail else ""
+                ),
+                NEXT_EXPORT,
+            ) from None
     zip_export = bundle is None and artifact.suffix.lower() == ".zip"
 
     def pack_target() -> Path:

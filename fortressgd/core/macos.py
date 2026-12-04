@@ -31,6 +31,7 @@ import subprocess
 import sys
 import sysconfig
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Iterator, NamedTuple, Sequence
@@ -53,6 +54,9 @@ APP_SKELETON = Path("misc") / "dist" / TEMPLATE_APP
 SCONS_VERSION = "4.10.1"
 BUILD_TREES_DIR = "build-trees"
 TREE_READY = Path(".fortressgd") / "ready"
+# The entrypoint's SCons output, kept in the tree; a compiler message can quote the
+# generated file.
+SCONS_LOGS = (".fortressgd-scons.log", ".fortressgd-scons.log.plain")
 # Zip entries get this time and fixed modes, so the template zip is reproducible.
 ZIP_TIME = (1980, 1, 1, 0, 0, 0)
 # build-deps.sh of a tag that supports macOS installs its dependencies here.
@@ -288,23 +292,102 @@ def scrub_tree(tree: Path, placeholder: Path) -> None:
     core = tree / "core"
     if core.is_dir():
         shutil.copyfile(placeholder, core / "fortressgd_gen.cpp")
-    doomed: list[Path] = []
-    if core.is_dir():
-        # Next to the sources, or under bin/obj with redirect_build_objects.
-        doomed += list(core.glob("fortressgd_gen.*.o")) + list(core.glob("libcore.*.a"))
-    obj = tree / "bin" / "obj"
-    if obj.is_dir():
-        doomed += [p for p in obj.rglob("fortressgd_gen.*") if p.is_file()]
-        doomed += [p for p in obj.rglob("libcore.*.a") if p.is_file()]
+    keep = core / "fortressgd_gen.cpp"
+    doomed: list[Path] = [tree / name for name in SCONS_LOGS]
+    # Wherever the build put them: next to the sources, or under bin/obj with
+    # redirect_build_objects. The tree's .git is Godot's checkout, never built into.
+    for path in _tree_files(tree):
+        name = path.name
+        if (name.startswith("fortressgd_gen.") and path != keep) or (
+            name.startswith("libcore.") and name.endswith(".a")
+        ):
+            doomed.append(path)
     doomed += [p for p in (tree / "bin").glob("godot.macos.*") if p.is_file()]
     for path in doomed:
-        path.unlink()
+        path.unlink(missing_ok=True)
+
+
+def _tree_files(tree: Path) -> Iterator[Path]:
+    """Every regular file of a build tree outside its .git."""
+    for dirpath, dirnames, filenames in os.walk(tree):
+        if dirpath == str(tree):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+        for name in filenames:
+            path = Path(dirpath) / name
+            if path.is_file() and not path.is_symlink():
+                yield path
+
+
+_GEN_ARRAY = re.compile(r"\[(\d+)\]\s*=\s*\{([^{}]*)\}")
+
+
+def generated_needles(gen_cpp: Path) -> list[tuple[str, bytes]]:
+    """The first bytes of each encoded array in a project's generated file. They are
+    stored verbatim wherever the compiled code is (a binary, a non-LTO object), so a
+    tree file holding one still holds the project's key material."""
+    needles: dict[bytes, None] = {}
+    for match in _GEN_ARRAY.finditer(gen_cpp.read_text(encoding="utf-8")):
+        try:
+            values = [int(v, 0) for v in match.group(2).split(",") if v.strip()]
+        except ValueError:
+            continue
+        if len(values) >= 16 and all(0 <= v < 256 for v in values):
+            needles[bytes(values[:32])] = None
+    return [("generated code", n) for n in needles]
+
+
+def check_scrubbed(tree: Path, needles: Sequence[tuple[str, bytes]], since: float) -> None:
+    """Fail, and delete the tree, when a file the relink wrote still holds the
+    project's generated code after scrub_tree. Only files written since `since`
+    can hold it; LTO bitcode does not store the arrays verbatim, so the names
+    scrub_tree deletes remain the first line of defence."""
+    fresh = [p for p in _tree_files(tree) if p.stat().st_mtime >= since]
+    leaks = scan_paths(fresh, needles)
+    if leaks:
+        names = sorted({str(leak.path.relative_to(tree)) for leak in leaks})
+        shutil.rmtree(tree, ignore_errors=True)
+        raise ToolError(
+            "the macOS build tree still held this project's generated code after the relink "
+            "({0}); the tree was deleted".format(", ".join(names)),
+            NEXT_TEMPLATES,
+        )
+
+
+def _remove_stale_trees(tree: Path) -> None:
+    """Delete this tag and arch's trees built from other inputs (an older Xcode or
+    FortressGD), unless a build holds one."""
+    import fcntl
+
+    prefix = tree.name.rsplit("-", 1)[0] + "-"
+    for other in tree.parent.glob(prefix + "*"):
+        if other == tree or not other.is_dir():
+            continue
+        lock = other.with_name(other.name + ".lock")
+        with open(lock, "a+") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            shutil.rmtree(other, ignore_errors=True)
+        lock.unlink(missing_ok=True)
+
+
+# What the entrypoint, SCons, Xcode and the dependency scripts may see of the
+# caller's environment. A container gets an explicit list (templates.py); a native
+# build must not pass on the rest either: FORTRESSGD_SECRET, and variables Godot's
+# own build reads, such as SCRIPT_AES256_ENCRYPTION_KEY, which would bake a key
+# into every template built in the tree.
+ENV_ALLOWED = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "TERM", "LANG", "LC_ALL", "LC_CTYPE",
+    "DEVELOPER_DIR", "SDKROOT",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "GIT_TERMINAL_PROMPT",
+})
 
 
 def _entry_env(base: dict[str, str], values: dict[str, str]) -> dict[str, str]:
-    env = dict(base)
-    for key in ("FGD_SECRET_HASH", "FGD_PATCHSET", "FGD_LTO", "FORTRESSGD_GEN_CPP", "FGD_DIALECT_ID"):
-        env.pop(key, None)
+    env = {k: v for k, v in base.items() if k in ENV_ALLOWED}
     env.update(values)
     return env
 
@@ -422,6 +505,9 @@ def build_macos_template(
         "FORTRESSGD_GEN_CPP": str(gen_cpp),
     }
     placeholder = root / "common" / "fortressgd_gen_placeholder.cpp"
+    generated = generated_needles(gen_cpp)
+    if not generated:
+        raise ToolError("{0} holds no encoded arrays; it was not written by the generator".format(gen_cpp), NEXT_TEMPLATES)
     use_trees = dialect and not from_source
     binaries: dict[str, Path] = {}
     manifests: dict[str, Path] = {}
@@ -454,7 +540,10 @@ def build_macos_template(
                                 "{0} build tree".format(arch),
                             )
                         _prune_tree(tree, arch)
+                        scrub_tree(tree, placeholder)
                         (tree / TREE_READY).write_text(json.dumps({"inputs": inputs}) + "\n", encoding="utf-8")
+                        _remove_stale_trees(tree)
+                    since = time.time() - 2
                     try:
                         _run_entrypoint(
                             _entry_env(env, dict(common, **project, FGD_ARCH=arch, FGD_MODE="relink",
@@ -464,6 +553,7 @@ def build_macos_template(
                         )
                     finally:
                         scrub_tree(tree, placeholder)
+                    check_scrubbed(tree, generated, since)
                     if arch == MACOS_ARCHS[0]:
                         shutil.copytree(tree / APP_SKELETON, skeleton_parent / TEMPLATE_APP)
             else:
