@@ -25,7 +25,7 @@ Cache key: `fgd-templates-{godot}-{patchset}-{secret_hash}-g{generator}-{platfor
 
 Set `key_epoch` to the project's `[production].key_epoch` (default `"0"`). The Action builds templates for that pack key, masks it in logs, and scans outputs for it.
 
-With `platforms: "macos"` the action must run on a macOS runner (`runs-on: macos-26`) and builds natively, without Docker (DESIGN.md §18.9). It installs SCons 4.10.1 in a venv, and restores and saves `~/.cache/fortressgd/build-trees` under `fgd-macos-trees-{godot}-{tree_key}`, where `tree_key` (`python -m fortressgd.core.macos tree-key --godot X`) covers both arches' tree inputs, Xcode's SDK and clang included. A cold run compiles each arch for about 15 minutes; later runs relink. The final scan covers the trees too, but it looks for the secret and derived keys, not for generated code; `templates build` itself checks that each relink left none in the trees (DESIGN.md §18.9). Build Linux and Windows templates in another job, on Linux, and hand the macOS template to a Linux export job as an artifact: an Actions cache saved on macOS does not restore on Linux.
+With `platforms: "macos"` the action must run on a macOS runner (`runs-on: macos-26`) and builds natively, without Docker (DESIGN.md §18.9). It installs SCons 4.10.1 in a venv, and restores and saves `~/.cache/fortressgd/build-trees` under `fgd-macos-trees-{godot}-{tree_key}`, where `tree_key` (`python -m fortressgd.core.macos tree-key --godot X`) covers both arches' tree inputs, Xcode's SDK and clang included. A cold run compiles both arches in about 19 minutes; later runs relink in about 35 seconds. The final scan covers the trees too, but it looks for the secret and derived keys, not for generated code; `templates build` itself checks that each relink left none in the trees (DESIGN.md §18.9). Build Linux and Windows templates in another job, on Linux, and hand the macOS template to a Linux export job as an artifact: an Actions cache saved on macOS does not restore on Linux.
 
 The trees are compiled code every later macOS template links against, restored from the repository's Actions cache. Whoever can write that cache can plant objects in them. If that matters for your repository, set `cache_build_trees: "false"` and the action compiles them on every run.
 
@@ -76,8 +76,8 @@ Measured on GitHub-hosted `ubuntu-latest` runners by the e2e workflow (Godot 4.6
 | Linux template from source (`dialect = false` or `--from-source`) | about 18–25 min |
 | Windows template from source | about 30–40 min |
 | Shared export editor (`--editor`), from source, once per Godot tag | about 35 min |
-| macOS build tree, once per arch on a `macos-26` runner (prototype run 47358934297) | 841–984 s per arch |
-| Warm macOS template: relink of both arches in their build trees, lipo, sign, zip (prototype) | 16–26 s per arch |
+| macOS template, cold: both build trees compiled, then the relink, on a `macos-26` runner (e2e run 47368933465) | 1115 s (about 9 min per arch) |
+| Warm macOS template: both arches relinked in their trees, lipo, sign, zip (e2e run 47368933465) | 33–34 s |
 
 A full-LTO relink reoptimizes the whole program, so it gains little from more cores (252 s on 4 local cores, about 165 s on 16). If hosted-runner times go over 600 s, DESIGN.md §18.4 switches templates to ThinLTO with a link cache.
 

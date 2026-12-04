@@ -347,7 +347,7 @@ pip install "fortressgd[macos]"        # the SCons Godot's release uses
 fortressgd templates build --godot 4.7.2 --platform macos
 ```
 
-- The first build compiles Godot once per arch (x86_64 and arm64, about 15 minutes each on a GitHub-hosted runner) into build trees under the cache directory. Later builds, for any project, recompile one file and relink in them, in about 20 seconds per arch. A new Xcode or FortressGD release gets new trees.
+- The first build compiles Godot once per arch (x86_64 and arm64, about 19 minutes for both on a GitHub-hosted runner) into build trees under the cache directory. Later builds, for any project, recompile one file and relink in them, in about 35 seconds for both arches. A new Xcode or FortressGD release gets new trees.
 - The template is one universal binary, packaged as Godot's `macos.zip`. Players need macOS 10.13 (Intel) or 11 (Apple silicon), as for stock Godot 4.7.
 - `templates build` without `--platform` skips `macos` on another host, with a note.
 - Export the macOS preset on any machine: `fortressgd export --preset macOS`. Set its export path to a `.zip` or `.app` (make a `.dmg` or `.pkg` from the checked app afterwards), and Binary Format → Architecture to `universal`. `export` and `verify` check the pack inside the app and scan its executable.
