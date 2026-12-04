@@ -29,7 +29,10 @@ from fortressgd.core.secret import SECRET_BYTES
 # order instead of one of three loop shapes, two of which compiled the same.
 # v5: the generated file also defines fgd_message(), FortressGD's runtime
 # messages decoded from per-build data (#20), so the API and every file change.
-CODEGEN_VERSION = 5
+# v6: the generated file also defines fgd_string_key(), the key the template
+# decrypts encrypted string constants with (#19), and every op chain has at least
+# one keyed operation (opchain.build_chain).
+CODEGEN_VERSION = 6
 
 _CODEGEN_PREFIX = "fortressgd.codegen.v{0}".format(CODEGEN_VERSION).encode("ascii")
 _SEED_LEN = 32

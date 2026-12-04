@@ -75,6 +75,23 @@ class NamelessCheckTests(unittest.TestCase):
         with self.assertRaisesRegex(CheckError, "Variant type 17"):
             fgdn_contents(struct.pack("<IIII", 0, 1, 0, 0) + struct.pack("<I", 17) + fgdn)
 
+    def test_fgdn_after_node_paths_and_encrypted_strings(self) -> None:
+        # nameless_bytecode with encrypt_strings (#19): String constants are
+        # PackedByteArrays, and ^"..." literals are NodePaths.
+        from fortressgd.core.gdc import VARIANT_NODE_PATH, VARIANT_PACKED_BYTE_ARRAY, VARIANT_STRING_NAME
+        from fortressgd.core.string_table import KIND_STRING, encrypt_constant
+
+        constants = [
+            (VARIANT_PACKED_BYTE_ARRAY, encrypt_constant(bytes(32), KIND_STRING, "FortressGD sample project")),
+            (VARIANT_NODE_PATH, "../Player:position"),
+            (VARIANT_STRING_NAME, "on_hit"),
+        ]
+        blob = encode_gdsc(["_ready", "health"], nameless=True, token_line_count=2, token_count=2, constants=constants)
+        self.assertEqual(
+            _check(_pack({"res://main.gdc": blob}, dialect=False), "nameless", ["health"]),
+            ["res://main.gdc: nameless (2 names, 2 line starts in FGDN)"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

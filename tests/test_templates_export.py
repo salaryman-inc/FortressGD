@@ -55,6 +55,7 @@ def _write_godot_stub_bin(directory: Path, log_path: Path) -> Path:
         "    'FORTRESSGD_SECRET': os.environ.get('FORTRESSGD_SECRET'),\n"
         "    'FORTRESSGD_PACK_PARAMS': os.environ.get('FORTRESSGD_PACK_PARAMS'),\n"
         "    'FORTRESSGD_NAMELESS': os.environ.get('FORTRESSGD_NAMELESS'),\n"
+        "    'FORTRESSGD_STRINGS': os.environ.get('FORTRESSGD_STRINGS'),\n"
         "    'XDG_CACHE_HOME': os.environ.get('XDG_CACHE_HOME'),\n"
         "    'presets': (Path(sys.argv[sys.argv.index('--path') + 1]) / 'export_presets.cfg')"
         ".read_text(encoding='utf-8') if '--path' in sys.argv else None,\n"
@@ -425,6 +426,129 @@ class TemplatesExportCliTests(unittest.TestCase):
             proc = run_fortressgd("export", "--preset", "Linux", cwd=root, env=env)
             self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
             self.assertIn("nameless_bytecode = true needs one", proc.stderr)
+            self.assertIn("fortressgd templates build --editor --godot 4.6.2", proc.stderr)
+
+    def _set_strings(self, root: Path, enabled: bool, plain: list[str] | None = None) -> None:
+        toml = root / ".fortressgd.toml"
+        text = toml.read_text(encoding="utf-8")
+        text = text.replace(
+            "encrypt_strings = {0}".format("false" if enabled else "true"),
+            "encrypt_strings = {0}".format("true" if enabled else "false"),
+        )
+        self.assertIn("encrypt_strings = {0}".format("true" if enabled else "false"), text)
+        if plain is not None:
+            self.assertIn("plain_strings = []", text)
+            text = text.replace("plain_strings = []", "plain_strings = {0}".format(json.dumps(plain)))
+        toml.write_text(text, encoding="utf-8")
+
+    def _packed_constants(self, root: Path, dialect: bool) -> list[tuple[int, object]]:
+        from fortressgd.core.gdc import gdsc_constants
+
+        return gdsc_constants(self._packed_gdc(root, dialect))
+
+    def test_encrypt_strings_export_passes_the_string_key_for_one_run(self) -> None:
+        # #19: the shared editor encrypts string constants only when the export sets
+        # FORTRESSGD_STRINGS, with the per-build string key, for dialect = false
+        # (stock packs, --export-release) as well as dialect = true.
+        from fortressgd.core.gdc import STRING_VARIANTS, VARIANT_PACKED_BYTE_ARRAY
+        from fortressgd.core.string_table import decrypt_constant, format_strings_env, string_key_for_secret
+        from tests.godot_stub import STUB_CONSTANTS
+
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_strings(root, True)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", XDG_CACHE_HOME="/users/own/cache")
+                # verify_on_export is on: the pack passed the encrypt_strings check.
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
+                key = string_key_for_secret(secret, "4.6.2")
+                data = json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+                self.assertEqual(data["FORTRESSGD_STRINGS"], format_strings_env(key))
+                self.assertIsNone(data["FORTRESSGD_NAMELESS"])
+                self.assertIn("--export-pack" if dialect else "--export-release", data["argv"])
+                self.assertIn("editor-cache", data["XDG_CACHE_HOME"])
+                # The key reaches the editor's environment only: not the CLI's
+                # output, not the presets it wrote for the run.
+                self.assertNotIn(key.hex(), proc.stdout + proc.stderr)
+                self.assertNotIn(key.hex(), data["presets"])
+                self.assertNotIn(key.hex(), (root / "export_presets.cfg").read_text(encoding="utf-8"))
+                constants = self._packed_constants(root, dialect)
+                self.assertFalse([c for c in constants if c[0] in STRING_VARIANTS])
+                texts = [
+                    decrypt_constant(key, value)[1] for vtype, value in constants if vtype == VARIANT_PACKED_BYTE_ARRAY
+                ]
+                self.assertEqual(texts, [text for vtype, text in STUB_CONSTANTS if vtype in STRING_VARIANTS])
+
+    def test_plain_strings_stay_plain_and_pass_verify(self) -> None:
+        from fortressgd.core.gdc import VARIANT_STRING, VARIANT_STRING_NAME
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            self._set_dialect(root, False)
+            self._set_strings(root, True, plain=["on_hit"])
+            proc = self._export_with_stub(root, FGD_STUB_GDSC="1")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            data = json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+            self.assertTrue(data["FORTRESSGD_STRINGS"].endswith(":" + b"on_hit".hex()))
+            constants = self._packed_constants(root, False)
+            self.assertIn((VARIANT_STRING_NAME, "on_hit"), constants)
+            self.assertNotIn((VARIANT_STRING, "FortressGD sample project"), constants)
+            proc = run_fortressgd("verify", "build/game.x86_64", cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+    def test_export_without_encrypt_strings_never_passes_the_key(self) -> None:
+        # Only a project that opted in gets encrypted strings, even when the
+        # caller's environment has the variable.
+        from fortressgd.core.gdc import VARIANT_STRING
+
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_strings(root, False)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", FORTRESSGD_STRINGS="1:" + "ab" * 32)
+                self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+                data = json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+                self.assertIsNone(data["FORTRESSGD_STRINGS"])
+                self.assertIn((VARIANT_STRING, "FortressGD sample project"), self._packed_constants(root, dialect))
+
+    def test_encrypt_strings_export_fails_when_the_editor_ignores_the_key(self) -> None:
+        # An official editor, or a shared editor built before #19, writes the
+        # literals as text. Export fails even with verify_on_export off, and the
+        # error counts the literals without quoting them.
+        cases = ((False, "FGD_STUB_IGNORE_PARAMS"), (False, "FGD_STUB_IGNORE_STRINGS"), (True, "FGD_STUB_IGNORE_STRINGS"))
+        for dialect, switch in cases:
+            with self.subTest(dialect=dialect, editor=switch), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                self._set_strings(root, True)
+                self._set_verify_on_export(root, False)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", **{switch: "1"})
+                self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+                self.assertIn("main.gdc: 3 string constant(s) as plain text", proc.stderr)
+                self.assertIn("FORTRESSGD_STRINGS", proc.stderr)
+                self.assertIn("fortressgd templates build --editor --godot 4.6.2", proc.stderr)
+                self.assertNotIn("FortressGD sample project", proc.stderr + proc.stdout)
+
+    def test_encrypt_strings_export_without_an_editor_names_the_build_command(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            self._set_dialect(root, False)
+            self._set_strings(root, True)
+            secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
+            cache = templates_cache_dir(root / "cache")
+            cache.mkdir(parents=True, exist_ok=True)
+            name = template_filename("4.6.2", "linux", "x86_64", patchset_for_tag("4.6.2"), secret_hash(secret))
+            (cache / name).write_bytes(b"stub-template")
+            env = base_env()
+            env["PATH"] = str(root / "empty-bin")
+            for key in ("FORTRESSGD_GODOT", "GODOT", "GODOT_BIN", "FORTRESSGD_EDITOR"):
+                env.pop(key, None)
+            proc = run_fortressgd("export", "--preset", "Linux", cwd=root, env=env)
+            self.assertEqual(proc.returncode, 1, proc.stderr + proc.stdout)
+            self.assertIn("encrypt_strings = true needs one", proc.stderr)
             self.assertIn("fortressgd templates build --editor --godot 4.6.2", proc.stderr)
 
     def _export_with_stub(self, root: Path, *, require_signature: bool = False, **stub_env: str):

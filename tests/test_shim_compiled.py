@@ -76,7 +76,7 @@ class PlaceholderTests(unittest.TestCase):
     def test_holds_no_values(self) -> None:
         code = (_COMMON / "fortressgd_gen_placeholder.cpp").read_text(encoding="utf-8")
         self.assertNotRegex(code, r"0x[0-9a-fA-F]{2}")
-        self.assertEqual(code.count("__builtin_trap();"), 6)  # one per fortressgd_gen_api.h function
+        self.assertEqual(code.count("__builtin_trap();"), 7)  # one per fortressgd_gen_api.h function
 
     def test_template_linked_with_it_stops_at_startup(self) -> None:
         if not _COMPILERS:

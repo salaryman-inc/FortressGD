@@ -104,6 +104,7 @@ class PatchTests(unittest.TestCase):
             self.assertEqual(names[3], "0004-opcode-map.patch")
             self.assertEqual(names[4], "0005-pack-signatures.patch")
             self.assertEqual(names[5], "0006-signed-file-md5.patch")
+            self.assertEqual(names[6], "0007-string-table.patch")
             patch = tag_dir / "0001-key-derive.patch"
             text = patch.read_text(encoding="utf-8")
             self.assertTrue(text.startswith("diff --git"), msg=tag)
@@ -138,6 +139,12 @@ class PatchTests(unittest.TestCase):
             # sign_packs reaches one file only, through a per-build header, so a
             # precompiled tree serves signing and non-signing templates (§18.4).
             self.assertEqual(sig.count('#include "core/fortressgd_variant.h"'), 1)
+            strings = (tag_dir / "0007-string-table.patch").read_text(encoding="utf-8")
+            self.assertTrue(strings.startswith("diff --git"), msg=tag)
+            self.assertIn("FORTRESSGD_STRINGS", strings)
+            self.assertIn("FORTRESSGD_STRINGS_EXPORT", strings)
+            self.assertIn("fgd_string_key", strings)
+            self.assertIn("gdscript_tokenizer_buffer.cpp", strings)
             for other in names:
                 if other != "0005-pack-signatures.patch":
                     text = (tag_dir / other).read_text(encoding="utf-8")
@@ -241,6 +248,28 @@ class PatchTests(unittest.TestCase):
                 # counts are written from the stock tables in the #else branch.
                 self.assertIn("encode_uint32(identifier_map.size(), &contents.write[0]);", tok, msg=tag)
                 self.assertIn("encode_uint32(token_lines.size(), &contents.write[8]);", tok, msg=tag)
+                # #19: templates (FORTRESSGD_STRINGS) decrypt string constants when
+                # they load a script; only the shared editor (FORTRESSGD_STRINGS_EXPORT)
+                # encrypts them, and only when the export sets FORTRESSGD_STRINGS.
+                str_load = _lines_under(tok, "FORTRESSGD_STRINGS")
+                str_save = _lines_under(tok, "FORTRESSGD_STRINGS_EXPORT")
+                self.assertIn("fgd_string_key(key);", str_load, msg=tag)
+                self.assertIn("aes.decrypt_cfb(", str_load, msg=tag)
+                self.assertIn("fortressgd_wipe(key, sizeof(key));", str_load, msg=tag)
+                self.assertIn("return ERR_INVALID_DATA;", str_load, msg=tag)
+                self.assertIn("err = _fgd_str_decrypt(v);", str_load, msg=tag)
+                self.assertNotIn("encrypt_cfb", str_load, msg=tag)
+                self.assertNotIn("fortressgd_strings_export", str_load, msg=tag)
+                self.assertIn("aes.encrypt_cfb(", str_save, msg=tag)
+                self.assertIn("fortressgd_strings_export();", str_save, msg=tag)
+                self.assertIn("fortressgd_strings_keep(", str_save, msg=tag)
+                self.assertIn("fgd_strings.on ? _fgd_str_encrypt(fgd_strings, fgd_v) : fgd_v", str_save, msg=tag)
+                self.assertNotIn("fgd_string_key", str_save, msg=tag)
+                # Decrypted when the constant table is read, before any token uses it.
+                decrypt_at = tok.index("err = _fgd_str_decrypt(v);")
+                self.assertLess(decrypt_at, tok.index("constants.write[i] = v;", decrypt_at), msg=tag)
+                # Without the define the save loop is stock.
+                self.assertIn("for (const Variant &v : rev_constant_map) {", tok, msg=tag)
                 self.assertIn("FGD_OPCODE_MAP", codegen)
                 self.assertIn("FGD_OPCODE_UNMAP", vm)
                 self.assertIn("FORTRESSGD_SIGN_PACKS", patched)
@@ -278,7 +307,7 @@ class PatchTests(unittest.TestCase):
                 self.assertIn("memcmp(fgd_md5, pf.md5, 16)", pack_cpp)
                 self.assertIn("f = Ref<FileAccess>();", pack_cpp)
                 log_lines.append(
-                    "{0}: git apply --check+apply ok; derive+wipe; dialect magic/perm; nameless; opcode map; sign".format(tag)
+                    "{0}: git apply --check+apply ok; derive+wipe; dialect magic/perm; nameless; opcode map; sign; strings".format(tag)
                 )
         self._log = "\n".join(log_lines)
 

@@ -28,6 +28,7 @@ from fortressgd.core.pack_dialect import (
 from fortressgd.core.pack_sign import signing_seed
 from fortressgd.core.paths import patches_root
 from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex
+from fortressgd.core.string_table import string_key_for_secret
 from fortressgd.core.version import SUPPORTED_GODOT
 from tests.gdpc_fixture import embed_exe, make_gdpc
 from tests.support import run_fortressgd, write_godot_stub
@@ -139,6 +140,7 @@ class ScanBytesTests(unittest.TestCase):
             "project secret": self.secret,
             "mangler key": bytes.fromhex(derive_mangle_key(self.secret)),
             "derived AES key": dialect_key_for_secret(self.secret, TAG),
+            "string key": string_key_for_secret(self.secret, TAG),
             "pack-signing seed": signing_seed(self.secret, TAG),
         }
         for name, raw in materials.items():

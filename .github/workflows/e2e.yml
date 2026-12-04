@@ -1,7 +1,8 @@
 name: End-to-end
 
 # Builds real templates in Docker, exports the sample project with the official
-# editor and the shared FortressGD editor (dialect and nameless bytecode),
+# editor and the shared FortressGD editor (dialect, nameless bytecode and
+# encrypted string literals),
 # verifies the artifacts, runs the exported games, and runs the pinned unpackers
 # against them. It compiles Godot, so it runs
 # weekly, on demand, and when the engine-facing parts change on main.
@@ -29,6 +30,8 @@ on:
       - "tests/cross_build.py"
       - "tests/test_unpackers.py"
       - "tests/nameless_check.py"
+      - "fortressgd/core/string_table.py"
+      - "tests/strings_check.py"
       - ".github/workflows/e2e.yml"
 
 permissions:
@@ -241,7 +244,7 @@ jobs:
           template() {
             # The cached Linux template for a secret file and epoch suffix ("" or "-e1").
             sh="$(python3 -c 'import sys; from fortressgd.core.kdf import secret_hash; from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex; from pathlib import Path; print(secret_hash(secret_bytes_from_hex(read_secret_file(Path(sys.argv[1])))))' "$1")"
-            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g5$2" ! -name '*.manifest.json' | grep . | head -n 1
+            find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-$GODOT-template_release-linux-x86_64-*-$sh-g6$2" ! -name '*.manifest.json' | grep . | head -n 1
           }
           a="$(template "$PROJ/.fortressgd.secret" "")"
           b="$(template "$RUNNER_TEMP/second.secret" "")"
@@ -409,6 +412,36 @@ jobs:
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q "FortressGD sample project"
 
+      # encrypt_strings with dialect = false (#19): export passes the per-build
+      # string key to the shared editor in FORTRESSGD_STRINGS, the editor stores
+      # each String, StringName and NodePath constant encrypted, and the template
+      # decrypts them when it loads a script. nameless_bytecode goes off again, so
+      # the GDRE test of this pack (unpackers) decompiles it and finds no literal.
+      - name: Encrypted string literals with dialect = false
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          sed -i 's/^nameless_bytecode = true/nameless_bytecode = false/' .fortressgd.toml
+          sed -i 's/^encrypt_strings = false/encrypt_strings = true/' .fortressgd.toml
+          grep -q '^nameless_bytecode = false' .fortressgd.toml
+          grep -q '^encrypt_strings = true' .fortressgd.toml
+          # export fails unless every string constant is encrypted; verify_on_export checks again.
+          fortressgd export --preset Linux
+          fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.strings_check --project . --expect encrypted \
+            --literal "FortressGD sample project" build/linux/game.pck
+          # The template decrypts the literal before the script prints it.
+          out="$(timeout 120 ./build/linux/game.x86_64 --headless --quit-after 30 2>&1 || true)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "FortressGD sample project"
+          mkdir -p "$RUNNER_TEMP/strings-pack" && cp build/linux/game.pck "$RUNNER_TEMP/strings-pack/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: strings-pack-${{ matrix.godot }}
+          path: ${{ runner.temp }}/strings-pack/
+          if-no-files-found: error
+          retention-days: 3
+
   # dialect = true: the shared export editor (DESIGN.md §18.5) writes the pack with
   # the project's magic and index order, passed in FORTRESSGD_PACK_PARAMS. The
   # official editor is also on FORTRESSGD_GODOT, for the import step, so this
@@ -459,6 +492,16 @@ jobs:
           PY
           # nameless_bytecode is off: the shared editor writes the stock tables (#73).
           PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.nameless_check --project . --expect stock build/linux/game.pck
+
+      # encrypt_strings is off: the same shared editor writes string constants as
+      # text (#19).
+      - name: Plain string literals without encrypt_strings
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          grep -q '^encrypt_strings = false' .fortressgd.toml
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.strings_check --project . --expect plain \
+            --literal "FortressGD sample project" build/linux/game.pck
 
       - name: Stage the dialect pack
         run: mkdir -p "$RUNNER_TEMP/dialect-pack" && cp "$PROJ/build/linux/game.pck" "$RUNNER_TEMP/dialect-pack/"
@@ -542,6 +585,38 @@ jobs:
           printf '%s\n' "$out" | grep -q "FORTRESSGD_PACK_PARAMS is malformed"
           [ ! -e "$RUNNER_TEMP/bad.pck" ] || { echo "error: the editor wrote a pack anyway" >&2; exit 1; }
 
+      - name: The shared editor refuses a malformed FORTRESSGD_STRINGS
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          editor="$(find ~/.cache/fortressgd/templates -maxdepth 1 -name 'godot-${{ matrix.godot }}-editor-linux-x86_64-*' ! -name '*.manifest.json')"
+          set +e
+          out="$(FORTRESSGD_STRINGS=1:not-a-key timeout 300 "$editor" --headless --path . --export-pack Linux "$RUNNER_TEMP/bad-strings.pck" 2>&1)"
+          code=$?
+          set -e
+          printf '%s\n' "$out" | tail -20
+          [ "$code" -eq 2 ] || { echo "error: the editor exited $code, not 2" >&2; exit 1; }
+          printf '%s\n' "$out" | grep -q "FORTRESSGD_STRINGS is malformed"
+          [ ! -e "$RUNNER_TEMP/bad-strings.pck" ] || { echo "error: the editor wrote a pack anyway" >&2; exit 1; }
+
+      # #19 with dialect = true (--export-pack), on top of nameless bytecode, which
+      # the nameless step above left on. The template copied there runs it.
+      - name: Encrypted string literals with dialect = true
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          sed -i 's/^encrypt_strings = false/encrypt_strings = true/' .fortressgd.toml
+          grep -q '^encrypt_strings = true' .fortressgd.toml
+          fortressgd export --preset Linux
+          fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.strings_check --project . --expect encrypted \
+            --literal "FortressGD sample project" build/linux/game.pck
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.nameless_check --project . --expect nameless \
+            --name _ready --name print build/linux/game.pck
+          out="$(cd build/linux && timeout 120 ./game.x86_64 --headless --quit-after 30 2>&1 || true)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "FortressGD sample project"
+
   keydot:
     name: KeyDot regression (Godot ${{ matrix.godot }})
     needs: export
@@ -622,6 +697,16 @@ jobs:
         with:
           name: nameless-pack-${{ matrix.godot }}
           path: ${{ runner.temp }}/nameless
+      # #19: the export job's encrypt_strings pack. GDRE decompiles it once the
+      # pack layer is removed, and must find no string literal in the result.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: strings-pack-${{ matrix.godot }}
+          path: ${{ runner.temp }}/strings
+      - name: Point the GDRE test at the encrypt_strings pack
+        run: |
+          test -s "$RUNNER_TEMP/strings/game.pck"
+          echo "FORTRESSGD_STRINGS_PCK=$RUNNER_TEMP/strings/game.pck" >> "$GITHUB_ENV"
 
       - name: Get the official Godot editor
         id: godot

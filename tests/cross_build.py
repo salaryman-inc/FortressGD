@@ -7,12 +7,15 @@ Two parts, both run by the e2e workflow on real templates:
    template, it learns where A's key pieces and their decode constants sit in the
    binary, then on a target binary finds the same bytes, reads the arrays at the
    same relative offsets and decodes them with A's operation chain. It must
-   recover A's key from A, and fail on a build with another secret or epoch.
+   recover A's key from A, and fail on a build with another secret or epoch. It
+   runs once per key the template decodes (KEY_APIS): the pack key and the string
+   key of encrypt_strings (#19).
 
 2. A machine-code comparison. In each template it finds the instructions that
-   load that build's key arrays (from the build's own source), takes the code
-   around them, and measures the longest run of instructions two builds share,
-   with addresses and branch targets masked out. It must stay under a threshold.
+   load that build's key arrays (from the build's own source, both keys), takes
+   the code around them, and measures the longest run of instructions two builds
+   share, with addresses and branch targets masked out. It must stay under a
+   threshold.
 
 These show that builds differ. They do not show that a static extractor for
 builds in general is impossible (§18.7).
@@ -36,7 +39,11 @@ from pathlib import Path
 
 _FN = re.compile(r"^static void (fgd__\w+)\(uint8_t out\[(\d+)\]\) \{$")
 _ARRAY = re.compile(r"^\tstatic const volatile uint8_t (\w+)\[(\d+)\] = \{ ([0-9a-fx, ]*) \};$")
-_PIECE_CALL = re.compile(r"^\t(fgd__k\d+)\(r_key \+ (\d+)\);$")
+_PIECE_CALL = re.compile(r"^\t(fgd__\w+)\(r_key \+ (\d+)\);$")
+# The generated functions that assemble a 32-byte key from pieces, and the
+# plaintext_values() entry each returns: the pack key, and since generator v6 the
+# string key that decrypts string constants (#19).
+KEY_APIS = (("fgd_derive_key", "key"), ("fgd_string_key", "string_key"))
 
 # Generator v3 emits each operation in one of several equal forms (emit.py): the
 # loop may run forwards, backwards or two-at-a-time, and an op may use an equal
@@ -103,8 +110,9 @@ class GenSource:
         return [a for name, _ in self.key_pieces for a in self.functions[name].arrays.values()]
 
 
-def parse_gen_cpp(text: str) -> GenSource:
-    """Parse the generated decode functions and fgd_derive_key's piece order."""
+def parse_gen_cpp(text: str, api: str = "fgd_derive_key") -> GenSource:
+    """Parse the generated decode functions and the piece order of ``api``, one of
+    the KEY_APIS functions."""
     functions: dict[str, DecodeFn] = {}
     pieces: list[tuple[str, int]] = []
     cur: DecodeFn | None = None
@@ -117,7 +125,7 @@ def parse_gen_cpp(text: str) -> GenSource:
             functions[cur.name] = cur
             seen = set()
             continue
-        if line.startswith("void fgd_derive_key("):
+        if line.startswith("void {0}(".format(api)):
             in_derive = True
             continue
         if line == "}":
@@ -153,7 +161,7 @@ def parse_gen_cpp(text: str) -> GenSource:
                 seen.add(arg)
             break
     if not pieces:
-        raise ValueError("no key pieces in fgd_derive_key")
+        raise ValueError("no key pieces in {0}".format(api))
     for name, _ in pieces:
         if name not in functions or "enc" not in functions[name].arrays:
             raise ValueError("key piece {0} not parsed".format(name))
@@ -418,15 +426,18 @@ def key_arrays_va(binary: bytes, source: GenSource, key: bytes) -> list[tuple[in
     return sorted(ranges)
 
 
-def key_code(path: Path, binary: bytes, source: GenSource, key: bytes, objdump: str, *, gap: int = 512) -> list[list[Insn]]:
-    """The machine code that handles this build's key, as runs of instructions.
+def key_code(
+    path: Path, binary: bytes, keys: list[tuple[GenSource, bytes]], objdump: str, *, gap: int = 512
+) -> list[list[Insn]]:
+    """The machine code that handles this build's keys, as runs of instructions.
 
-    One pass over the whole disassembly finds every instruction that addresses one
-    of the build's key arrays. Hits closer than ``gap`` bytes are one routine, which
-    runs from its first array access to its last; a second, narrow objdump call
-    returns its instructions. Nothing else of the binary is kept in memory.
+    ``keys`` is (parsed source, key) for each key the build decodes. One pass over
+    the whole disassembly finds every instruction that addresses one of their key
+    arrays. Hits closer than ``gap`` bytes are one routine, which runs from its
+    first array access to its last; a second, narrow objdump call returns its
+    instructions. Nothing else of the binary is kept in memory.
     """
-    ranges = key_arrays_va(binary, source, key)
+    ranges = sorted(r for source, key in keys for r in key_arrays_va(binary, source, key))
     if not ranges:
         raise ValueError("no key arrays found in the binary")
     starts = [r[0] for r in ranges]
@@ -490,13 +501,13 @@ def _source(godot: str, secret_file: Path, epoch: int) -> str:
     return render_gen_cpp(secret, concrete_godot_tag(godot), key_epoch=epoch)
 
 
-def _expected_key(godot: str, secret_file: Path, epoch: int) -> bytes:
+def _expected_key(godot: str, secret_file: Path, epoch: int, value: str = "key") -> bytes:
     from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex
     from fortressgd.core.templates import concrete_godot_tag
     from fortressgd.generator.generate import plaintext_values
 
     secret = secret_bytes_from_hex(read_secret_file(secret_file))
-    return plaintext_values(secret, concrete_godot_tag(godot), key_epoch=epoch)["key"]
+    return plaintext_values(secret, concrete_godot_tag(godot), key_epoch=epoch)[value]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -514,16 +525,23 @@ def main(argv: list[str] | None = None) -> int:
 
     a_path, a_secret, a_epoch = _load(args.a)
     a_bin = a_path.read_bytes()
-    a_src = parse_gen_cpp(_source(args.godot, a_secret, a_epoch))
-    a_key = _expected_key(args.godot, a_secret, a_epoch)
-    profile = train(a_bin, a_src, a_key)
-    got = extract(a_bin, profile)
-    if got != a_key:
-        print("error: the reference extractor did not recover build A's key from build A", file=sys.stderr)
-        return 1
-    report.append("- Reference extractor for build A recovers A's key from A ({0} pieces).".format(len(profile.pieces)))
+    a_text = _source(args.godot, a_secret, a_epoch)
+    a_keys: list[tuple[GenSource, bytes]] = []
+    profiles: list[tuple[str, str, Profile]] = []  # (api, plaintext_values entry, profile)
+    for api, value in KEY_APIS:
+        a_src = parse_gen_cpp(a_text, api)
+        a_key = _expected_key(args.godot, a_secret, a_epoch, value)
+        profile = train(a_bin, a_src, a_key)
+        got = extract(a_bin, profile)
+        if got != a_key:
+            print("error: the reference extractor did not recover build A's {0} from build A".format(value), file=sys.stderr)
+            return 1
+        report.append("- Reference extractor for build A's {0} ({1}) recovers it from A ({2} pieces).".format(
+            value, api, len(profile.pieces)))
+        a_keys.append((a_src, a_key))
+        profiles.append((api, value, profile))
 
-    a_code = key_code(a_path, a_bin, a_src, a_key, args.objdump)
+    a_code = key_code(a_path, a_bin, a_keys, args.objdump)
     # Control: A against itself shares all of its key code, so the measure is not
     # passing because it finds nothing to compare.
     n_self, bytes_self, _ = longest_shared_run(a_code, a_code)
@@ -536,18 +554,21 @@ def main(argv: list[str] | None = None) -> int:
         path, secret, epoch = _load(spec)
         label = "{0} (epoch {1})".format(path.name, epoch)
         data = path.read_bytes()
-        other_key = _expected_key(args.godot, secret, epoch)
-        try:
-            key = extract(data, profile)
-        except ExtractionFailed as exc:
-            report.append("- {0}: the extractor fails ({1}).".format(label, exc))
-        else:
-            if key == other_key:
-                print("error: build A's extractor recovered the key of {0}".format(label), file=sys.stderr)
-                failed = True
-            report.append("- {0}: the extractor returns bytes that are not the key.".format(label))
-        src = parse_gen_cpp(_source(args.godot, secret, epoch))
-        code = key_code(path, data, src, other_key, args.objdump)
+        text = _source(args.godot, secret, epoch)
+        keys: list[tuple[GenSource, bytes]] = []
+        for api, value, profile in profiles:
+            other_key = _expected_key(args.godot, secret, epoch, value)
+            keys.append((parse_gen_cpp(text, api), other_key))
+            try:
+                key = extract(data, profile)
+            except ExtractionFailed as exc:
+                report.append("- {0}: the {1} extractor fails ({2}).".format(label, value, exc))
+            else:
+                if key == other_key:
+                    print("error: build A's extractor recovered the {0} of {1}".format(value, label), file=sys.stderr)
+                    failed = True
+                report.append("- {0}: the {1} extractor returns bytes that are not the {1}.".format(label, value))
+        code = key_code(path, data, keys, args.objdump)
         n, nbytes, run = longest_shared_run(a_code, code)
         report.append(
             "- {0}: longest key-code instruction run shared with A: {1} instructions ({2} bytes); limit {3}.".format(

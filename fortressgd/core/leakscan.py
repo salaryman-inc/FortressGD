@@ -40,9 +40,10 @@ def secret_needles(secret: bytes, godot_tag: str | None = None, key_epoch: int =
     """
     Byte strings whose presence in an output means the secret or a derived key leaked.
 
-    Covers the secret, the mangler key, the derived AES key, and the pack-signing
-    seed, each as raw bytes and as hex text. With no godot_tag the tag-dependent
-    keys (AES key, signing seed) are not covered.
+    Covers the secret, the mangler key, the derived AES key, the string key
+    (encrypt_strings, #19) and the pack-signing seed, each as raw bytes and as hex
+    text. With no godot_tag the tag-dependent keys (AES key, string key, signing
+    seed) are not covered.
     """
     from fortressgd.core.mangle import derive_mangle_key
 
@@ -52,7 +53,10 @@ def secret_needles(secret: bytes, godot_tag: str | None = None, key_epoch: int =
         from fortressgd.core.pack_dialect import dialect_key_for_secret
         from fortressgd.core.pack_sign import signing_seed
 
+        from fortressgd.core.string_table import string_key_for_secret
+
         needles += _encodings("derived AES key", dialect_key_for_secret(secret, godot_tag, key_epoch=key_epoch))
+        needles += _encodings("string key", string_key_for_secret(secret, godot_tag, key_epoch=key_epoch))
         needles += _encodings("pack-signing seed", signing_seed(secret, godot_tag))
     return needles
 

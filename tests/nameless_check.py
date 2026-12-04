@@ -20,7 +20,15 @@ import struct
 import sys
 from pathlib import Path
 
-from fortressgd.core.gdc import FGDN_MAGIC, decode_ident_entry, find_gdsc, gdsc_debug_name_counts
+from fortressgd.core.gdc import (
+    FGDN_MAGIC,
+    VARIANT_NODE_PATH,
+    VARIANT_PACKED_BYTE_ARRAY,
+    decode_constant,
+    decode_ident_entry,
+    find_gdsc,
+    gdsc_debug_name_counts,
+)
 
 
 class CheckError(Exception):
@@ -43,6 +51,9 @@ def _skip_variant(data: bytes, i: int) -> int:
     if vtype in (4, 21):  # STRING, STRING_NAME
         n = struct.unpack_from("<I", data, i)[0]
         return i + 4 + n + (-n % 4)
+    if vtype in (VARIANT_NODE_PATH, VARIANT_PACKED_BYTE_ARRAY):
+        # ^"..." literals, and string constants encrypt_strings encrypted (#19).
+        return decode_constant(data, i - 4)[2]
     sizes = {5: 8, 6: 8, 7: 16, 8: 16, 9: 12, 10: 12, 12: 16, 13: 16, 20: 16}  # vectors, rects, colors
     if vtype in sizes:
         return i + sizes[vtype] * (2 if flag64 and vtype != 20 else 1)

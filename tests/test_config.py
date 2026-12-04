@@ -30,6 +30,27 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(ctx.exception.next_command, NEXT_DOCTOR)
         self.assertIn("Run: fortressgd doctor", ctx.exception.format())
 
+    def test_encrypt_strings_and_plain_strings(self) -> None:
+        # #19: off by default; plain_strings is a list of whole literals.
+        data = validate(parse_toml(default_toml_text()))
+        self.assertIs(data["production"]["encrypt_strings"], False)
+        self.assertEqual(data["production"]["plain_strings"], [])
+        data = parse_toml(default_toml_text())
+        data["production"]["encrypt_strings"] = True
+        data["production"]["plain_strings"] = ["on_hit", "res://levels/one.tscn"]
+        self.assertEqual(validate(data)["production"]["plain_strings"], ["on_hit", "res://levels/one.tscn"])
+        for bad in ("on_hit", [""], [1], ["ok", True], True):
+            data = parse_toml(default_toml_text())
+            data["production"]["plain_strings"] = bad
+            with self.subTest(value=bad), self.assertRaises(ConfigError) as ctx:
+                validate(data)
+            self.assertIn("production.plain_strings must be an array of non-empty strings", str(ctx.exception))
+        data = parse_toml(default_toml_text())
+        data["production"]["encrypt_strings"] = "yes"
+        with self.assertRaises(ConfigError) as ctx:
+            validate(data)
+        self.assertIn("production.encrypt_strings must be a boolean", str(ctx.exception))
+
     def test_unknown_nested_key_is_error(self) -> None:
         data = parse_toml(default_toml_text())
         data["production"]["explode"] = True

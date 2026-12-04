@@ -28,7 +28,7 @@ Assume every value in a shipped binary is public. Someone who extracts one build
 - sign packs, so a `sign_packs` template still refuses a modified pack;
 - get back what was never shipped: script source text, comments, `assert`/`print_debug` lines, original identifiers renamed by the mangler, or files the release filters excluded. Mangled names are keyed by the project secret, so they cannot be reversed by hashing guessed names. Only the source map reverses them, and it stays in `.fortressgd/maps/`, out of the build folder and out of git.
 
-Protection that must survive a determined attacker comes from that last list, not from the encryption. The pack dialect, the opcode map and nameless bytecode only defeat tools that don't know FortressGD: nameless bytecode moves identifier names into an `FGDN` block the engine reads, so a FortressGD-aware decompiler gets every name back. Only the mangler removes names.
+Protection that must survive a determined attacker comes from that last list, not from the encryption. The pack dialect, the opcode map and nameless bytecode only defeat tools that don't know FortressGD: nameless bytecode moves identifier names into an `FGDN` block the engine reads, so a FortressGD-aware decompiler gets every name back. Only the mangler removes names. Encrypted string literals (`encrypt_strings`, #19) are the same kind of protection: the string key ships in the template like the pack key, so whoever extracts one build's string key reads that build's literals, and the game holds them decrypted in memory once a script has loaded. They keep literals from stock decompilers and from someone who holds only the pack key.
 
 ## Consequence
 
@@ -36,7 +36,7 @@ FortressGD is a release toolchain. Treat “stock tools fail on this build” as
 
 ## What the tests show about per-build code
 
-The e2e workflow builds the sample project with two secrets, and one of them at two key epochs. A reference extractor written from one build's generated source recovers that build's key, and fails on the other two. The key-handling machine code of two builds shares no run of more than 20 instructions once addresses are masked; each operation is emitted in one of several equal forms (DESIGN.md §18.3), so two builds share code only where their aligned operations also drew the same form. Stock GDRE Tools and KeyDot still fail on the protected builds. Details are in `docs/ci.md`.
+The e2e workflow builds the sample project with two secrets, and one of them at two key epochs. A reference extractor written from one build's generated source recovers that build's key, and fails on the other two; it does the same for the `encrypt_strings` key. The key-handling machine code of two builds shares no run of more than 20 instructions once addresses are masked; each operation is emitted in one of several equal forms (DESIGN.md §18.3), so two builds share code only where their aligned operations also drew the same form. Stock GDRE Tools and KeyDot still fail on the protected builds. Details are in `docs/ci.md`.
 
 That shows that builds differ. It does not show that a static extractor for FortressGD builds in general is impossible. The generator uses a fixed, public grammar of operations and forms, so a tool that recognizes that grammar, rather than one build's bytes, is not ruled out, though it must now handle every form of every operation. Treat per-build code as raising the cost of reusing an extractor, not as a guarantee.
 

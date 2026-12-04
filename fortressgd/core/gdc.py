@@ -62,6 +62,7 @@ def encode_gdsc(
     nameless: bool = False,
     token_line_count: int = 0,
     token_count: int = 0,
+    constants: list[tuple[int, object]] | None = None,
 ) -> bytes:
     """
     Minimal uncompressed GDSC blob with `token_line_count` line starts.
@@ -72,6 +73,9 @@ def encode_gdsc(
     patch reads: the names, so _binary_to_token can resolve IDENTIFIER tokens,
     then each line start's (token index, line, column), from which the
     tokenizer rebuilds NEWLINE and INDENT tokens.
+
+    ``constants`` are (Variant type, value) pairs for the constant table, encoded
+    as encode_constant writes them; no token refers to them.
     """
     line_starts = [(i, i + 1, 1) for i in range(token_line_count)]
     if nameless:
@@ -82,7 +86,9 @@ def encode_gdsc(
         ident_count = len(identifiers)
         ident_blob = b"".join(encode_ident_entry(n) for n in identifiers)
         lines = token_line_count
-    contents = struct.pack("<IIII", ident_count, 0, lines, token_count) + ident_blob
+    constants = constants or []
+    contents = struct.pack("<IIII", ident_count, len(constants), lines, token_count) + ident_blob
+    contents += b"".join(encode_constant(vtype, value) for vtype, value in constants)
     if lines:
         contents += b"".join(struct.pack("<II", index, line) for index, line, _col in line_starts)
         contents += b"".join(struct.pack("<II", index, col) for index, _line, col in line_starts)
@@ -229,3 +235,164 @@ def has_debug_name_tables(data: bytes) -> bool:
         return False
     ident_count, line_count = counts
     return ident_count > 0 or line_count > 0
+
+
+# ---------------------------------------------------------------- constant table
+# Variant types (core/variant/variant.h) a GDScript constant table holds: the
+# literals the tokenizer makes (null, bool, int, float, String, StringName,
+# NodePath), and the PackedByteArray an encrypted string constant becomes (#19).
+VARIANT_NIL = 0
+VARIANT_BOOL = 1
+VARIANT_INT = 2
+VARIANT_FLOAT = 3
+VARIANT_STRING = 4
+VARIANT_STRING_NAME = 21
+VARIANT_NODE_PATH = 22
+VARIANT_PACKED_BYTE_ARRAY = 29
+STRING_VARIANTS = (VARIANT_STRING, VARIANT_STRING_NAME, VARIANT_NODE_PATH)
+_ENCODE_FLAG_64 = 1 << 16
+
+
+def gdsc_contents(blob: bytes) -> bytes:
+    """The token-buffer contents of a GDSC blob (after the 12-byte header),
+    decompressed if needed. Raises CompressedGdscError or ValueError, like
+    gdsc_debug_name_counts."""
+    gdsc = find_gdsc(blob)
+    if gdsc is None or len(gdsc) < 12:
+        raise ValueError("not GDScript bytecode")
+    decompressed = struct.unpack_from("<I", gdsc, 8)[0]
+    if decompressed == 0:
+        return gdsc[12:]
+    try:
+        contents = _zstd_decompress(gdsc[12:])
+    except CompressedGdscError:
+        raise
+    except Exception as exc:
+        raise ValueError("corrupt compressed GDSC") from exc
+    if len(contents) != decompressed:
+        raise ValueError("compressed GDSC size mismatch")
+    return contents
+
+
+def _read_u32(data: bytes, i: int) -> int:
+    if i + 4 > len(data):
+        raise ValueError("truncated constant table")
+    return struct.unpack_from("<I", data, i)[0]
+
+
+def _read_utf8(data: bytes, i: int) -> tuple[str, int]:
+    """A marshalls.cpp string: u32 length, UTF-8 bytes, padding to 4."""
+    n = _read_u32(data, i)
+    i += 4
+    if i + n > len(data):
+        raise ValueError("truncated string constant")
+    text = data[i : i + n].decode("utf-8")
+    return text, i + n + (-n % 4)
+
+
+def decode_constant(data: bytes, i: int) -> tuple[int, object, int]:
+    """(Variant type, value, index after it) for the Variant encode_variant wrote at
+    ``i``, objects excluded. Strings come back as text (a NodePath as Godot writes
+    it as text), a PackedByteArray as bytes. Any other type raises ValueError, so a
+    check never reads past a value it does not understand."""
+    header = _read_u32(data, i)
+    vtype = header & 0xFF
+    flag64 = bool(header & _ENCODE_FLAG_64)
+    i += 4
+    if vtype == VARIANT_NIL:
+        return vtype, None, i
+    if vtype == VARIANT_BOOL:
+        return vtype, bool(_read_u32(data, i)), i + 4
+    if vtype in (VARIANT_INT, VARIANT_FLOAT):
+        size = 8 if flag64 else 4
+        if i + size > len(data):
+            raise ValueError("truncated constant table")
+        if vtype == VARIANT_INT:
+            value: object = struct.unpack_from("<q" if flag64 else "<i", data, i)[0]
+        else:
+            value = struct.unpack_from("<d" if flag64 else "<f", data, i)[0]
+        return vtype, value, i + size
+    if vtype in (VARIANT_STRING, VARIANT_STRING_NAME):
+        text, i = _read_utf8(data, i)
+        return vtype, text, i
+    if vtype == VARIANT_NODE_PATH:
+        names = _read_u32(data, i)
+        if not names & 0x80000000:
+            raise ValueError("old NodePath format")
+        names &= 0x7FFFFFFF
+        subnames = _read_u32(data, i + 4)
+        flags = _read_u32(data, i + 8)
+        i += 12
+        if flags & 2:
+            subnames += 1
+        parts = []
+        for _ in range(names + subnames):
+            part, i = _read_utf8(data, i)
+            parts.append(part)
+        text = ("/" if flags & 1 else "") + "/".join(parts[:names])
+        text += "".join(":" + s for s in parts[names:])
+        return vtype, text, i
+    if vtype == VARIANT_PACKED_BYTE_ARRAY:
+        n = _read_u32(data, i)
+        i += 4
+        if i + n > len(data):
+            raise ValueError("truncated PackedByteArray constant")
+        return vtype, bytes(data[i : i + n]), i + n + (-n % 4)
+    raise ValueError("constant of Variant type {0} is not a GDScript literal".format(vtype))
+
+
+def gdsc_constants(blob: bytes) -> list[tuple[int, object]]:
+    """Every (Variant type, value) in a GDSC blob's constant table."""
+    contents = gdsc_contents(blob)
+    if len(contents) < 16:
+        raise ValueError("truncated GDSC contents")
+    ident_count, const_count = struct.unpack_from("<II", contents, 0)
+    i = 16
+    for _ in range(ident_count):
+        n = _read_u32(contents, i)
+        i += 4 + n * 4
+        if i > len(contents):
+            raise ValueError("truncated identifier table")
+    out = []
+    for _ in range(const_count):
+        vtype, value, i = decode_constant(contents, i)
+        out.append((vtype, value))
+    return out
+
+
+def _encode_utf8(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+
+def encode_constant(vtype: int, value: object) -> bytes:
+    """One constant as encode_variant writes it, for the types decode_constant reads.
+    A NodePath is given as its text and split the way Godot's NodePath(String)
+    splits a plain path (names on "/", subnames on ":")."""
+    if vtype == VARIANT_NIL:
+        return struct.pack("<I", vtype)
+    if vtype == VARIANT_BOOL:
+        return struct.pack("<II", vtype, 1 if value else 0)
+    if vtype == VARIANT_INT:
+        assert isinstance(value, int)
+        if -(2**31) <= value < 2**31:
+            return struct.pack("<Ii", vtype, value)
+        return struct.pack("<Iq", vtype | _ENCODE_FLAG_64, value)
+    if vtype == VARIANT_FLOAT:
+        assert isinstance(value, float)
+        return struct.pack("<Id", vtype | _ENCODE_FLAG_64, value)
+    if vtype in (VARIANT_STRING, VARIANT_STRING_NAME):
+        assert isinstance(value, str)
+        return struct.pack("<I", vtype) + _encode_utf8(value)
+    if vtype == VARIANT_NODE_PATH:
+        assert isinstance(value, str)
+        absolute = value.startswith("/")
+        path, _, sub = value.lstrip("/").partition(":")
+        names = [n for n in path.split("/") if n]
+        subnames = sub.split(":") if sub else []
+        out = struct.pack("<IIII", vtype, len(names) | 0x80000000, len(subnames), 1 if absolute else 0)
+        return out + b"".join(_encode_utf8(p) for p in names + subnames)
+    if vtype == VARIANT_PACKED_BYTE_ARRAY:
+        assert isinstance(value, (bytes, bytearray))
+        return struct.pack("<II", vtype, len(value)) + bytes(value) + b"\0" * (-len(value) % 4)
+    raise ValueError("cannot encode Variant type {0}".format(vtype))

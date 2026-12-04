@@ -19,6 +19,7 @@ from pathlib import Path
 from fortressgd.core.secret import SECRET_BYTES
 from fortressgd.generator.generate import plaintext_values, render_gen_cpp
 from tests.cross_build import (
+    KEY_APIS,
     ExtractionFailed,
     Insn,
     _normalize,
@@ -40,18 +41,27 @@ def _secret(n: int) -> bytes:
 
 class ParseTests(unittest.TestCase):
     def test_source_decodes_to_the_key(self) -> None:
+        # Both keys the template decodes: the pack key and the string key (#19).
+        self.assertEqual(KEY_APIS, (("fgd_derive_key", "key"), ("fgd_string_key", "string_key")))
         for n in range(12):
             for epoch in (0, 1, 7):
                 secret = _secret(n)
-                src = parse_gen_cpp(render_gen_cpp(secret, "4.7.2", key_epoch=epoch))
-                key = bytearray(32)
-                covered = 0
-                for name, ofs in src.key_pieces:
-                    fn = src.functions[name]
-                    key[ofs : ofs + fn.length] = fn.decode(fn.arrays)
-                    covered += fn.length
-                self.assertEqual(covered, 32)
-                self.assertEqual(bytes(key), plaintext_values(secret, "4.7.2", key_epoch=epoch)["key"])
+                text = render_gen_cpp(secret, "4.7.2", key_epoch=epoch)
+                values = plaintext_values(secret, "4.7.2", key_epoch=epoch)
+                for api, value in KEY_APIS:
+                    src = parse_gen_cpp(text, api)
+                    key = bytearray(32)
+                    covered = 0
+                    for name, ofs in src.key_pieces:
+                        fn = src.functions[name]
+                        key[ofs : ofs + fn.length] = fn.decode(fn.arrays)
+                        covered += fn.length
+                    self.assertEqual(covered, 32)
+                    self.assertEqual(bytes(key), values[value], api)
+                self.assertNotEqual(
+                    {n for n, _ in parse_gen_cpp(text, "fgd_derive_key").key_pieces},
+                    {n for n, _ in parse_gen_cpp(text, "fgd_string_key").key_pieces},
+                )
 
     def test_every_chain_op_is_parsed(self) -> None:
         # Each chain array (k, p, s) is one op, and so is each rotate line.
@@ -66,6 +76,8 @@ class ParseTests(unittest.TestCase):
     def test_rejects_text_without_key_pieces(self) -> None:
         with self.assertRaises(ValueError):
             parse_gen_cpp("static void fgd__magic(uint8_t out[4]) {\n}\n")
+        with self.assertRaisesRegex(ValueError, "fgd_string_key"):
+            parse_gen_cpp("void fgd_derive_key(uint8_t r_key[32]) {\n}\n", "fgd_string_key")
 
 
 def _synthetic_binary(src, filler: bytes, order_seed: int) -> bytes:
@@ -132,6 +144,14 @@ class ExtractorTests(unittest.TestCase):
                 objs[label] = obj.read_bytes()
             profile = train(objs["a"], self.a, self.key_a)
             self.assertEqual(extract(objs["a"], profile), self.key_a)
+            for label in ("b", "a1"):
+                with self.assertRaises(ExtractionFailed, msg=label):
+                    extract(objs[label], profile)
+            # The string key (#19), from the same objects.
+            src = parse_gen_cpp(render_gen_cpp(_secret(1), "4.7.2"), "fgd_string_key")
+            skey = plaintext_values(_secret(1), "4.7.2")["string_key"]
+            profile = train(objs["a"], src, skey)
+            self.assertEqual(extract(objs["a"], profile), skey)
             for label in ("b", "a1"):
                 with self.assertRaises(ExtractionFailed, msg=label):
                     extract(objs[label], profile)

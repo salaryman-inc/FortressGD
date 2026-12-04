@@ -1,0 +1,139 @@
+diff --git a/modules/gdscript/gdscript_tokenizer_buffer.cpp b/modules/gdscript/gdscript_tokenizer_buffer.cpp
+--- a/modules/gdscript/gdscript_tokenizer_buffer.cpp
++++ b/modules/gdscript/gdscript_tokenizer_buffer.cpp
+@@ -30,6 +30,103 @@
+ 
+ #include "gdscript_tokenizer_buffer.h"
+ 
++#if defined(FORTRESSGD_STRINGS) || defined(FORTRESSGD_STRINGS_EXPORT)
++// Encrypted string constants (#19). fortressgd_kdf.h brings in the dialect header:
++// in a template the generated fgd_string_key(), in the shared export editor the
++// key `fortressgd export` passes in FORTRESSGD_STRINGS for one export.
++#include "core/crypto/crypto_core.h"
++#include "core/fortressgd_kdf.h"
++
++// A String, StringName or NodePath constant is stored as a PackedByteArray: its
++// kind (1, 2 or 3), a 16-byte IV, then its UTF-8 text under AES-256-CFB. The IV
++// is the first 16 bytes of SHA-256(key, kind, text), so the load side can tell a
++// wrong key or a damaged constant from a real one.
++static void _fgd_str_iv(const uint8_t *p_key, uint8_t p_kind, const uint8_t *p_text, int p_len, uint8_t r_iv[16]) {
++	uint8_t hash[32];
++	CryptoCore::SHA256Context sha;
++	sha.start();
++	sha.update(p_key, 32);
++	sha.update(&p_kind, 1);
++	sha.update(p_text, p_len);
++	sha.finish(hash);
++	memcpy(r_iv, hash, 16);
++}
++#endif
++
++#ifdef FORTRESSGD_STRINGS
++// Turn an encrypted constant back into the String, StringName or NodePath it was.
++static Error _fgd_str_decrypt(Variant &r_value) {
++	const PackedByteArray blob = r_value;
++	const int len = blob.size() - 17;
++	if (len < 0 || blob[0] < 1 || blob[0] > 3) {
++		return ERR_INVALID_DATA;
++	}
++	const uint8_t kind = blob[0];
++	Vector<uint8_t> text;
++	text.resize(len + 1);
++	uint8_t key[32];
++	uint8_t iv[16];
++	uint8_t check[16];
++	fgd_string_key(key);
++	memcpy(iv, blob.ptr() + 1, 16);
++	CryptoCore::AESContext aes;
++	aes.set_encode_key(key, 256);
++	aes.decrypt_cfb(len, iv, blob.ptr() + 17, text.ptrw());
++	_fgd_str_iv(key, kind, text.ptr(), len, check);
++	fortressgd_wipe(key, sizeof(key));
++	if (memcmp(check, blob.ptr() + 1, 16) != 0) {
++		return ERR_INVALID_DATA;
++	}
++	const String s = String::utf8((const char *)text.ptr(), len);
++	if (kind == 1) {
++		r_value = s;
++	} else if (kind == 2) {
++		r_value = StringName(s);
++	} else {
++		r_value = NodePath(s);
++	}
++	return OK;
++}
++#endif
++
++#ifdef FORTRESSGD_STRINGS_EXPORT
++// Encrypt a String, StringName or NodePath constant unless the project keeps its
++// text plain ([production].plain_strings). Other constants are returned as they are.
++static Variant _fgd_str_encrypt(const FortressgdStrings &p_strings, const Variant &p_value) {
++	uint8_t kind;
++	switch (p_value.get_type()) {
++		case Variant::STRING:
++			kind = 1;
++			break;
++		case Variant::STRING_NAME:
++			kind = 2;
++			break;
++		case Variant::NODE_PATH:
++			kind = 3;
++			break;
++		default:
++			return p_value;
++	}
++	const CharString text = p_value.operator String().utf8();
++	const uint8_t *src = (const uint8_t *)text.get_data();
++	const int len = text.length();
++	if (fortressgd_strings_keep(p_strings, src, (size_t)len)) {
++		return p_value;
++	}
++	PackedByteArray blob;
++	blob.resize(17 + len);
++	uint8_t *w = blob.ptrw();
++	w[0] = kind;
++	_fgd_str_iv(p_strings.key, kind, src, len, w + 1);
++	uint8_t iv[16];
++	memcpy(iv, w + 1, 16);
++	CryptoCore::AESContext aes;
++	aes.set_encode_key(p_strings.key, 256);
++	aes.encrypt_cfb(len, iv, src, w + 17);
++	return blob;
++}
++#endif
++
+ #include "core/io/compression.h"
+ #include "core/io/marshalls.h"
+ 
+@@ -202,6 +299,15 @@
+ 		}
+ 		b += len;
+ 		total_len -= len;
++#ifdef FORTRESSGD_STRINGS
++		// No literal is a PackedByteArray: this is a string the shared editor encrypted.
++		if (v.get_type() == Variant::PACKED_BYTE_ARRAY) {
++			err = _fgd_str_decrypt(v);
++			if (err) {
++				return err;
++			}
++		}
++#endif
+ 		constants.write[i] = v;
+ 	}
+ 
+@@ -384,7 +490,15 @@
+ 	}
+ 
+ 	// Save constants.
++#ifdef FORTRESSGD_STRINGS_EXPORT
++	// With FORTRESSGD_STRINGS set for this export, every String, StringName and
++	// NodePath constant is stored encrypted, except the project's plain_strings.
++	const FortressgdStrings &fgd_strings = fortressgd_strings_export();
++	for (const Variant &fgd_v : rev_constant_map) {
++		const Variant v = fgd_strings.on ? _fgd_str_encrypt(fgd_strings, fgd_v) : fgd_v;
++#else
+ 	for (const Variant &v : rev_constant_map) {
++#endif
+ 		int len;
+ 		// Objects cannot be constant, never encode objects.
+ 		Error err = encode_variant(v, nullptr, len, false);
