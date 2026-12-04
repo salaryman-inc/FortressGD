@@ -220,6 +220,8 @@ jobs:
             echo "PATCHES_DIR=$GITHUB_WORKSPACE/fortressgd/patches/$GODOT"
             echo "FORTRESSGD_COMMON=$GITHUB_WORKSPACE/fortressgd/patches/common"
             echo "GODOT_SRC=$RUNNER_TEMP/godot"
+            # The entrypoint defaults to /out, which is read-only on macOS; relinks set their own.
+            echo "OUT_DIR=$RUNNER_TEMP/out-prebuild"
           } >> "$GITHUB_ENV"
 
       - name: Prebuild (clone, patch, compile against the placeholder)
