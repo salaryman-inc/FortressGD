@@ -523,7 +523,23 @@ def _pack_output_path(export_path: str) -> str:
 MACOS_EXPORT_SUFFIXES = (".zip", ".app")
 
 
-def _check_macos_preset(preset: dict[str, Any], sign_packs: bool) -> bool:
+def _imports_etc2_astc(project_root: Path) -> bool:
+    """rendering/textures/vram_compression/import_etc2_astc is on in project.godot."""
+    section = ""
+    try:
+        lines = (project_root / "project.godot").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for raw in lines:
+        line = raw.strip()
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+        elif section == "rendering" and line.replace(" ", "") == "textures/vram_compression/import_etc2_astc=true":
+            return True
+    return False
+
+
+def _check_macos_preset(preset: dict[str, Any], sign_packs: bool, project_root: Path | None = None) -> bool:
     """Refuse a macOS preset FortressGD cannot protect. Returns True when the app's
     code signing must be off for this export (sign_packs)."""
     options = preset.get("_options") or {}
@@ -542,6 +558,14 @@ def _check_macos_preset(preset: dict[str, Any], sign_packs: bool) -> bool:
             NEXT_EXPORT,
         )
     codesign_on = str(options.get("codesign/codesign", "1")).strip() != "0"
+    if project_root is not None and not _imports_etc2_astc(project_root):
+        # Godot refuses the export without it; say so before it runs.
+        raise UserError(
+            "a universal macOS export needs ETC2/ASTC textures: set Project Settings → Rendering → "
+            "Textures → VRAM Compression → Import ETC2 ASTC (rendering/textures/vram_compression/"
+            "import_etc2_astc=true in project.godot)",
+            NEXT_EXPORT,
+        )
     notarize_on = str(options.get("notarization/notarization", "0")).strip() != "0"
     if sign_packs and notarize_on:
         raise UserError(
@@ -625,7 +649,7 @@ def export_preset(
                 ),
                 NEXT_DOCTOR,
             )
-    macos_codesign_off = platform == "macos" and _check_macos_preset(preset, _production_sign_packs(cfg))
+    macos_codesign_off = platform == "macos" and _check_macos_preset(preset, _production_sign_packs(cfg), root)
     pset = patchset_for_tag(godot_ver)
     cache = resolve_cache_dir_from_config(cfg)
     sign_packs = _production_sign_packs(cfg)

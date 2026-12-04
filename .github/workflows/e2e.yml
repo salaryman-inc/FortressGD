@@ -810,6 +810,9 @@ jobs:
           FORTRESSGD_GODOT: ${{ steps.godot.outputs.path }}
         run: |
           set -euo pipefail
+          # Godot exports universal and arm64 macOS apps only with ETC2/ASTC textures.
+          sed -i 's|^\[rendering\]$|[rendering]\ntextures/vram_compression/import_etc2_astc=true|' project.godot
+          grep -q '^textures/vram_compression/import_etc2_astc=true$' project.godot
           "$FORTRESSGD_GODOT" --headless --path . --import
           fortressgd export --preset macOS
           fortressgd verify build/macos/game.zip

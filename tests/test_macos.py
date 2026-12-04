@@ -551,6 +551,8 @@ class MacExportTests(unittest.TestCase):
 
         root = Path(tmp)
         write_godot_stub(root)
+        with open(root / "project.godot", "a", encoding="utf-8") as fh:
+            fh.write("\n[rendering]\n\ntextures/vram_compression/import_etc2_astc=true\n")
         self.assertEqual(run_fortressgd("init", cwd=root).returncode, 0)
         toml = root / ".fortressgd.toml"
         text = toml.read_text(encoding="utf-8")
@@ -662,6 +664,17 @@ class MacExportTests(unittest.TestCase):
                 self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
                 self.assertIn(message, proc.stderr)
                 self.assertFalse((root / "godot-env.json").exists(), "Godot must not run")
+
+    def test_needs_etc2_astc_textures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            project = root / "project.godot"
+            project.write_text(project.read_text(encoding="utf-8").replace("import_etc2_astc=true", "import_etc2_astc=false"),
+                               encoding="utf-8")
+            proc = self._export(root)
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            self.assertIn("Import ETC2 ASTC", proc.stderr)
+            self.assertFalse((root / "godot-env.json").exists(), "Godot must not run")
 
     def test_refuses_notarization_with_sign_packs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
