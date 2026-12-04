@@ -28,6 +28,8 @@ on:
       - "fortressgd/core/templates.py"
       - "testdata/**"
       - "tests/cross_build.py"
+      - "tests/pe_timestamp.py"
+      - "fortressgd/core/patches.py"
       - "tests/test_unpackers.py"
       - "tests/nameless_check.py"
       - "fortressgd/core/string_table.py"
@@ -114,6 +116,14 @@ jobs:
       - name: Build the template in Docker
         working-directory: ${{ env.PROJ }}
         run: fortressgd templates build --godot "${{ matrix.godot }}" --platform "${{ matrix.target == 'windows' && 'windows' || 'linux' }}"
+      # DESIGN.md §14: MinGW ld would write the link time into the PE header, and
+      # then no two builds of a Windows template would match.
+      - name: Check the Windows template carries no link time
+        if: matrix.target == 'windows'
+        run: |
+          set -euo pipefail
+          find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name "godot-${{ matrix.godot }}-template_release-windows-*" ! -name '*.manifest.json' | grep . \
+            | while read -r t; do python -m tests.pe_timestamp "$t"; done
       # tar keeps file modes, which artifacts drop.
       - name: Pack the built template
         run: tar -C "$HOME/.cache/fortressgd" -cf "$RUNNER_TEMP/built-${{ matrix.target }}.tar" templates
@@ -175,6 +185,9 @@ jobs:
           # Goal 2 of #51 is measured on one Godot version; both relink alike.
           - godot: "4.7.2"
             measure_relink: true
+          # The other version checks that a relink is reproducible (#25).
+          - godot: "4.6.2"
+            check_reproducible: true
     env:
       PROJ: ${{ github.workspace }}/../proj
     steps:
@@ -205,6 +218,23 @@ jobs:
           path: ${{ runner.temp }}/built-linux.tar
           if-no-files-found: error
           retention-days: 1
+
+      # DESIGN.md §14: two relinks of one project in one build image give the same
+      # bytes, so anyone with the secret can rebuild a template to check it.
+      - name: Relink the same project again; the template must not change
+        if: matrix.check_reproducible
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          cache="$HOME/.cache/fortressgd/templates"
+          name="$(find "$cache" -maxdepth 1 -name "godot-${{ matrix.godot }}-template_release-linux-*" ! -name '*.manifest.json' -printf '%f\n')"
+          [ "$(printf '%s\n' "$name" | grep -c .)" = 1 ] || { echo "expected one Linux template, got: $name"; exit 1; }
+          first="$RUNNER_TEMP/first-$name"
+          second="$cache/$name"
+          mv "$second" "$first"
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform linux
+          cmp "$first" "$second"
+          echo "Godot ${{ matrix.godot }} Linux: a second relink of the same project gave the same template ($(sha256sum < "$second" | cut -c1-64))" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # After the upload, so the test job never sees this second template. With the
       # build image built, another project's template recompiles fortressgd_gen.cpp

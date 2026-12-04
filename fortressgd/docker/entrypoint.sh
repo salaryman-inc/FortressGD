@@ -149,10 +149,11 @@ for line in (patches / "series").read_text(encoding="utf-8").splitlines():
     name = line.split("#", 1)[0].strip()
     if name:
         names.append(name)
-# Same inputs as fortressgd/core/patches.py patchset_inputs: series patches, then build-deps.sh.
-deps = patches / "build-deps.sh"
-if deps.is_file():
-    names.append("build-deps.sh")
+# Same inputs as fortressgd/core/patches.py patchset_inputs: series patches,
+# build-deps.sh, then the pinned upstream commit.
+for extra in ("build-deps.sh", "godot-commit"):
+    if (patches / extra).is_file():
+        names.append(extra)
 paths = [patches / n for n in names]
 # Templates (COMMON_DIR set): fortressgd/core/patches.py TEMPLATE_COMMON_FILES too.
 if common:
@@ -182,12 +183,28 @@ if [ "$FGD_TARGET" != "editor" ] && [ "$FGD_REQUIRE_SIGNATURE" = "1" ]; then
 fi
 DIALECT_ID="${FGD_DIALECT_ID:-}"
 
+# The upstream commit the tag must name ($PATCHES_DIR/godot-commit, #25).
+pinned_commit() {
+    # As fortressgd/core/patches.py upstream_commit: a # starts a comment anywhere.
+    PIN="$(sed 's/#.*//' "$PATCHES_DIR/godot-commit" 2>/dev/null | tr -d '[:space:]' || true)"
+    printf '%s\n' "$PIN" | grep -Eq '^[0-9a-f]{40}$' \
+        || err "$PATCHES_DIR/godot-commit must hold the 40-hex upstream commit of $GODOT_VERSION"
+    printf '%s\n' "$PIN"
+}
+
 clone_godot() {
     if [ -d "$GODOT_SRC/.git" ]; then
+        # A tree the caller prepared (tests): not cloned here, so not checked.
         return 0
     fi
+    PIN="$(pinned_commit)"
     git clone --depth 1 --branch "$GODOT_VERSION" https://github.com/godotengine/godot.git "$GODOT_SRC" \
         || err "git clone of Godot $GODOT_VERSION failed"
+    GOT="$(git -C "$GODOT_SRC" rev-parse HEAD)"
+    # A moved tag or a tampered mirror would otherwise build a different engine
+    # under the same name.
+    [ "$GOT" = "$PIN" ] || err "Godot $GODOT_VERSION is commit $GOT, not the pinned $PIN"
+    echo "fortressgd: Godot $GODOT_VERSION at pinned commit $PIN" >&2
 }
 
 # FGD_REQUIRE_PACK_SIGNATURE as a compile-time flag (never a stored value, §18.3).
@@ -315,7 +332,10 @@ run_scons() {
         BIN="$(ls -1 bin/godot.linuxbsd.template_release* 2>/dev/null | head -n 1 || true)"
     elif [ "$FGD_PLATFORM" = "windows" ]; then
         # shellcheck disable=SC2086
+        # MinGW ld writes the link time into the PE header unless told not to; with
+        # --no-insert-timestamp two relinks of one project give the same bytes.
         { scons platform=windows target=template_release production=yes debug_symbols=no arch="$FGD_ARCH" use_mingw=yes \
+            linkflags=-Wl,--no-insert-timestamp \
             $LTO_ARGS $DEPS_FLAGS cppdefines="$FGD_DEFINES" -j"$JOBS" 2>&1 || echo "FGD_SCONS_FAILED"; } | tee "$SCONS_LOG"
         ! grep -qx "FGD_SCONS_FAILED" "$SCONS_LOG" || err "scons windows template_release (mingw) failed"
         # scons also builds godot.windows.template_release.<arch>.console.exe, a small

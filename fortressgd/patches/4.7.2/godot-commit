@@ -1,0 +1,3 @@
+# The upstream commit 4.7.2-stable names. Template and build image builds refuse a
+# clone of the tag at any other commit, and CI checks the tag still points here.
+ed1daf0bf001b61586d9930840f2f1394092c079

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -167,6 +169,101 @@ class PatchTests(unittest.TestCase):
                     self.assertNotRegex(code, r"('.',\s*){3}'.'", "character string in " + where)
                     for args in _stringified_macro_args(code):
                         self.assertNotRegex(args, r"(?i)fgd|fortress", "stringified condition in " + where)
+
+    def test_each_tag_pins_its_upstream_commit(self) -> None:
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.version import SUPPORTED_GODOT
+
+        for tag in SUPPORTED_GODOT:
+            with self.subTest(tag=tag):
+                self.assertRegex(upstream_commit(PKG / "patches" / tag), r"\A[0-9a-f]{40}\Z")
+
+    def test_upstream_tags_still_name_the_pinned_commits(self) -> None:
+        """A moved upstream tag fails CI instead of silently changing the engine (#25)."""
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.version import SUPPORTED_GODOT
+
+        for tag in SUPPORTED_GODOT:
+            ref = "refs/tags/{0}-stable".format(tag)
+            proc = subprocess.run(
+                ["git", "ls-remote", "https://github.com/godotengine/godot.git", ref, ref + "^{}"],
+                capture_output=True, text=True, timeout=120, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rows = dict(line.split("\t")[::-1] for line in proc.stdout.splitlines() if "\t" in line)
+            got = rows.get(ref + "^{}", rows.get(ref))
+            with self.subTest(tag=tag):
+                self.assertEqual(got, upstream_commit(PKG / "patches" / tag))
+
+    def test_pin_format_matches_in_python_and_the_entrypoint(self) -> None:
+        """upstream_commit and the entrypoint's pinned_commit accept and refuse the same files."""
+        import re
+
+        from fortressgd.core.errors import ToolError
+        from fortressgd.core.patches import upstream_commit
+
+        entry = (PKG / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        func = re.search(r"^pinned_commit\(\) \{\n.*?^\}\n", entry, re.S | re.M).group(0)
+        sha = "001aa128b1cd80dc4e47e823c360bccf45ed6bad"
+        cases = {
+            sha + "\n": sha,
+            "# comment\n" + sha + "  # 4.6.2-stable\n\n": sha,
+            "  " + sha + "\t\n": sha,
+            "": None,
+            sha.upper() + "\n": None,
+            sha[:39] + "\n": None,
+            sha + "\n" + sha + "\n": None,
+            sha + "0\n": None,
+        }
+        for text, want in cases.items():
+            with self.subTest(text=text), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "godot-commit").write_text(text, encoding="utf-8")
+                try:
+                    got = upstream_commit(Path(tmp))
+                except ToolError:
+                    got = None
+                self.assertEqual(got, want)
+                script = 'err() { echo "error: $*" >&2; exit 3; }\n' + func + "pinned_commit\n"
+                run = subprocess.run(["sh", "-eu", "-c", script], capture_output=True, text=True,
+                                     env={**os.environ, "PATCHES_DIR": tmp, "GODOT_VERSION": "4.6.2-stable"})
+                self.assertEqual(run.stdout.strip() if run.returncode == 0 else None, want, run.stderr)
+
+    def test_missing_pin_is_refused(self) -> None:
+        from fortressgd.core.errors import ToolError
+        from fortressgd.core.patches import upstream_commit
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ToolError):
+                upstream_commit(Path(tmp))
+
+    def test_the_pin_is_in_every_id(self) -> None:
+        """A new pin renames templates and the editor and rebuilds the build image."""
+        import shutil
+
+        from fortressgd.core.templates import (
+            build_image_inputs_id,
+            editor_patchset_for_tag,
+            patchset_for_tag,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "patches"
+            shutil.copytree(PKG / "patches", root)
+            def ids() -> tuple[str, str, str]:
+                pset = patchset_for_tag("4.6.2", root)
+                return (pset, editor_patchset_for_tag("4.6.2", root),
+                        build_image_inputs_id("4.6.2", "linux", "x86_64", pset, patches_dir=root))
+
+            before = ids()
+            (root / "4.6.2" / "godot-commit").write_text("f" * 40 + "\n", encoding="utf-8")
+            after = ids()
+            for old, new in zip(before, after):
+                self.assertNotEqual(old, new)
+
+    def test_entrypoint_checks_the_pinned_commit(self) -> None:
+        entry = (PKG / "docker" / "entrypoint.sh").read_text(encoding="utf-8")
+        self.assertIn('"$PATCHES_DIR/godot-commit"', entry)
+        self.assertIn('[ "$GOT" = "$PIN" ] || err', entry)
 
     def test_apply_check_on_upstream_tag(self) -> None:
         log_lines = []

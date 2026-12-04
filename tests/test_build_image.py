@@ -116,6 +116,48 @@ class BuildImageModeTests(unittest.TestCase):
         self.assertEqual(list((self.godot_src / "bin").glob("godot.*template_release*")), [])
         self.assertFalse(self.out.exists() and any(self.out.iterdir()))
 
+    def _fake_clone(self, head: str) -> dict[str, str]:
+        """A git whose clone copies the seeded tree and whose HEAD is `head`."""
+        real_git = shutil.which("git")
+        bindir = self.tmp / "gitbin"
+        bindir.mkdir(exist_ok=True)
+        fake = bindir / "git"
+        fake.write_text(
+            "#!{python}\n"
+            "import os, shutil, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:1] == ['clone']:\n"
+            "    shutil.copytree({seed!r}, args[-1], symlinks=True)\n"
+            "    sys.exit(0)\n"
+            "if args[-2:] == ['rev-parse', 'HEAD']:\n"
+            "    print({head!r})\n"
+            "    sys.exit(0)\n"
+            "os.execv({git!r}, [{git!r}] + args)\n".format(
+                python=sys.executable, seed=str(self.godot_src), head=head, git=real_git),
+            encoding="utf-8",
+        )
+        fake.chmod(0o755)
+        return self._env("prebuild", PATH=str(bindir) + os.pathsep + self.path,
+                         GODOT_SRC=str(self.tmp / "cloned"))
+
+    def test_prebuild_refuses_a_clone_at_another_commit(self) -> None:
+        from fortressgd.core.patches import upstream_commit
+
+        pin = upstream_commit(self.patches)
+        run = self._run(self._fake_clone("f" * 40))
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertIn("is commit {0}, not the pinned {1}".format("f" * 40, pin), run.stderr)
+        shutil.rmtree(self.tmp / "cloned")
+        run = self._run(self._fake_clone(pin))
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("at pinned commit " + pin, run.stderr)
+
+    def test_prebuild_refuses_a_malformed_pin(self) -> None:
+        (self.patches / "godot-commit").write_text("not-a-commit\n", encoding="utf-8")
+        run = self._run(self._fake_clone("f" * 40))
+        self.assertEqual(run.returncode, 3, run.stdout + run.stderr)
+        self.assertIn("godot-commit must hold the 40-hex upstream commit", run.stderr)
+
     def test_relink_replays_the_prebuild_and_writes_the_template(self) -> None:
         self._prebuild()
         run = self._run(self._relink_env(FGD_REQUIRE_SIGNATURE="1"))
@@ -222,7 +264,12 @@ with log.open("a", encoding="utf-8") as fh:
 built = Path(os.environ["FAKE_DOCKER_BUILT"])
 if args[:2] == ["image", "inspect"]:
     # The template image exists; a build image exists once `docker build` made it.
-    sys.exit(0 if not args[2].startswith("fortressgd-build:") or (built / args[2].replace("/", "_")).exists() else 1)
+    ref = args[-1]
+    present = not ref.startswith("fortressgd-build:") or (built / ref.replace("/", "_")).exists()
+    if present and "--format" in args:
+        import hashlib
+        print("sha256:" + hashlib.sha256(ref.encode()).hexdigest())
+    sys.exit(0 if present else 1)
 if args[0] == "build":
     (built / args[args.index("-t") + 1].replace("/", "_")).write_text("built")
     sys.exit(0)
@@ -308,6 +355,47 @@ class HostBuildImageTests(unittest.TestCase):
         second = self._build(generate_secret_hex())
         self.assertEqual([c for c in second if c[0] == "build"], [])
         self.assertEqual(len(self._runs(second)), 1)
+
+    def test_manifest_records_the_commit_and_the_image(self) -> None:
+        import hashlib
+
+        from fortressgd.core.patches import upstream_commit
+        from fortressgd.core.secret import generate_secret_hex
+        from fortressgd.core.templates import docker_image, read_manifest
+        from fortressgd.core.version import __version__
+
+        cases = ({}, {"image": "example.org/fgd-build:custom"}, {"from_source": True}, {"dialect": False})
+        for kwargs in cases:
+            with self.subTest(**kwargs):
+                (run,) = self._runs(self._build(generate_secret_hex(), **kwargs))
+                (template,) = [p for p in (self.tmp / "cache").rglob("godot-*") if ".manifest." not in p.name]
+                manifest = read_manifest(template)
+                self.assertEqual(manifest["godot_commit"], upstream_commit(PKG / "patches" / "4.6.2"))
+                self.assertEqual(manifest["fortressgd_version"], __version__)
+                if "from_source" in kwargs or "dialect" in kwargs:
+                    # A toolchain image is not a build image: --image would refuse it.
+                    self.assertEqual(manifest["build_mode"], "source")
+                    self.assertEqual(manifest["toolchain_image"], docker_image())
+                    self.assertNotIn("build_image", manifest)
+                    self.assertNotIn("build_image_id", manifest)
+                else:
+                    self.assertEqual(manifest["build_mode"], "relink")
+                    self.assertEqual(manifest["build_image"], run[-1])
+                    self.assertEqual(kwargs.get("image", run[-1]), run[-1])
+                    self.assertEqual(manifest["build_image_id"], "sha256:" + hashlib.sha256(run[-1].encode()).hexdigest())
+                shutil.rmtree(self.tmp / "cache")
+
+    def test_a_missing_pin_fails_before_any_build(self) -> None:
+        from fortressgd.core.errors import ToolError
+        from fortressgd.core.secret import generate_secret_hex
+
+        root = self.tmp / "patches"
+        shutil.copytree(PKG / "patches", root)
+        (root / "4.6.2" / "godot-commit").unlink()
+        with self.assertRaises(ToolError):
+            self._build(generate_secret_hex(), patches_dir=root, image="example.org/fgd-build:custom")
+        self.assertFalse(self.log.exists() and self.log.read_text().strip())
+        self.assertFalse((self.tmp / "cache").exists() and any((self.tmp / "cache").rglob("godot-*")))
 
     def test_no_secret_reaches_docker(self) -> None:
         from fortressgd.core.secret import generate_secret_hex

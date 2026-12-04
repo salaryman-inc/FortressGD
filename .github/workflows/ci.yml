@@ -97,7 +97,8 @@ jobs:
     # runs the shipped key reassembly, and checks the header holds nothing the
     # project secret or signing seed can be recovered from. It also checks the
     # engine's Ed25519 pack-signature verifier against the Python signer, and the
-    # shared export editor's FORTRESSGD_PACK_PARAMS reader against the CLI.
+    # shared export editor's FORTRESSGD_PACK_PARAMS reader against the CLI, and that
+    # MinGW links reproducibly with the template build's flags (#25).
     name: Template key material (g++, clang++, MinGW)
     needs: changes
     if: needs.changes.outputs.code == 'true'
@@ -115,7 +116,7 @@ jobs:
         env:
           # The test fails if any of these is missing instead of skipping it.
           FORTRESSGD_REQUIRE_COMPILERS: "g++,clang++,x86_64-w64-mingw32-g++"
-        run: python -m unittest -v tests.test_generator.TemplateKeyMaterialTests tests.test_engine_ed25519 tests.test_shared_editor.EditorHeaderTests
+        run: python -m unittest -v tests.test_generator.TemplateKeyMaterialTests tests.test_engine_ed25519 tests.test_shared_editor.EditorHeaderTests tests.test_reproducible.MingwLinkTests
 
   package:
     name: Wheel and sdist install
