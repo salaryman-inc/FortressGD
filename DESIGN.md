@@ -194,7 +194,7 @@ Engine support: **current Godot stable + previous stable** listed in `SUPPORTED_
 
 When adding a Godot tag:
 
-1. Copy the closest `fortressgd/patches/<tag>/` folder.
+1. Copy the closest `fortressgd/patches/<tag>/` folder, and set its `godot-commit` to the commit the new tag names (`git ls-remote https://github.com/godotengine/godot.git refs/tags/<tag>-stable^{}`). Builds refuse a clone at any other commit (§14).
 2. `fortressgd doctor --godot NEW` must apply every patch with `--check`.
 3. Docker build templates for `windows` and `linux`.
 4. Export `testdata/sample_project` and run `fortressgd verify`.
@@ -202,7 +202,7 @@ When adding a Godot tag:
 
 If a patch fails to apply, fail CI. Do not silently skip patches.
 
-Patchset id = SHA256 of the concatenation of all applied patch bytes for that tag, hex truncated to 12 chars. Embed in template filenames.
+Patchset id = SHA256 of the concatenation of the bytes of the tag's applied patches, `build-deps.sh` and `godot-commit`, hex truncated to 12 chars (a template's id also covers its fixed common files, §18.4). Embed in template filenames.
 
 ---
 
