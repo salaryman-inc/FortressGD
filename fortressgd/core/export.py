@@ -35,6 +35,7 @@ from fortressgd.core.project import (
     require_godot_root,
 )
 from fortressgd.core.secret import load_secret_hex, secret_bytes_from_hex
+from fortressgd.core.string_table import STRINGS_ENV, format_strings_env, string_key_for_secret
 from fortressgd.core.templates import (
     DEFAULT_ARCH,
     concrete_godot_tag,
@@ -170,6 +171,45 @@ def _require_nameless_bytecode(
         )
 
 
+def _require_encrypted_strings(
+    pack_file: Path,
+    *,
+    use_dialect: bool,
+    secret: bytes,
+    godot_tag: str,
+    key_epoch: int,
+    binary: str,
+    plain_strings: list[str],
+) -> None:
+    """Fail when a packed .gdc still holds a string literal as text although
+    encrypt_strings is on: the editor was not the FortressGD export editor, or one
+    built before #19, which ignores FORTRESSGD_STRINGS. Also fails on a constant
+    that does not decrypt with the string key the template will hold. Runs
+    whatever verify_on_export says, like the nameless check. The error gives
+    counts, never a literal."""
+    from fortressgd.core.pack_dialect import dialect_params_for_secret, read_dialect_listing
+    from fortressgd.core.verify import read_stock_listing, string_literal_problems
+
+    data = pack_file.read_bytes()
+    magic, perm, aes_key = dialect_params_for_secret(secret, godot_tag, key_epoch=key_epoch)
+    if use_dialect:
+        listing = read_dialect_listing(data, magic=magic, perm=perm, aes_key=aes_key, source=str(pack_file))
+    else:
+        listing = read_stock_listing(
+            data, secret=secret, godot_tag=godot_tag, source=str(pack_file), key_epoch=key_epoch
+        )
+    string_key = string_key_for_secret(secret, godot_tag, key_epoch=key_epoch)
+    problems = string_literal_problems(data, listing, aes_key, string_key, plain_strings)
+    if problems:
+        raise UserError(
+            "{0} wrote string literals that are not encrypted ({1}); encrypt_strings = true "
+            "needs the FortressGD export editor, which reads {2}".format(
+                Path(binary).name, "; ".join(problems), STRINGS_ENV
+            ),
+            editor_build_command(godot_tag),
+        )
+
+
 def parse_export_presets(text: str) -> list[dict[str, Any]]:
     """Parse Godot export_presets.cfg into a list of presets (index order)."""
     sections: dict[str, dict[str, str]] = {}
@@ -279,6 +319,16 @@ def _production_mangle(cfg: dict[str, Any]) -> bool:
 def _production_nameless(cfg: dict[str, Any]) -> bool:
     production = cfg.get("production") or {}
     return bool(production.get("nameless_bytecode", False))
+
+
+def _production_encrypt_strings(cfg: dict[str, Any]) -> bool:
+    production = cfg.get("production") or {}
+    return bool(production.get("encrypt_strings", False))
+
+
+def _production_plain_strings(cfg: dict[str, Any]) -> list[str]:
+    production = cfg.get("production") or {}
+    return [s for s in production.get("plain_strings") or [] if isinstance(s, str)]
 
 
 def _production_minify_shaders(cfg: dict[str, Any]) -> bool:
@@ -439,6 +489,8 @@ def export_preset(
     dialect=true: FortressGD-patched headless editor --export-pack (DESIGN.md §8.3).
     nameless_bytecode=true: the FortressGD editor in both cases, with FORTRESSGD_NAMELESS=1
     (DESIGN.md §8.4); dialect=false keeps --export-release and stock packs.
+    encrypt_strings=true: the FortressGD editor too, with the string key in
+    FORTRESSGD_STRINGS for that one run (#19).
 
     Does not persist aes_key or the raw secret. Restores export_presets.cfg.
     Does not reimplement the Godot packer in Python.
@@ -537,20 +589,22 @@ def export_preset(
     cred_existed = cred_path.is_file()
     cred_backup = cred_path.read_bytes() if cred_existed else None
 
-    # Only the shared FortressGD editor writes dialect packs or nameless bytecode
-    # (#73). With dialect = false it reads and writes stock packs, so nameless
-    # bytecode does not need the dialect.
+    # Only the shared FortressGD editor writes dialect packs, nameless bytecode
+    # (#73) or encrypted string constants (#19). With dialect = false it reads and
+    # writes stock packs, so neither bytecode option needs the dialect.
     nameless_on = _production_nameless(cfg)
-    shared_editor = use_dialect or nameless_on
+    strings_on = _production_encrypt_strings(cfg)
+    shared_editor = use_dialect or nameless_on or strings_on
     if godot_bin:
         binary = godot_bin
     elif shared_editor:
-        binary = find_dialect_editor(
-            godot_ver,
-            environ=env,
-            cache_dir=cache,
-            needed_for="dialect = true" if use_dialect else "nameless_bytecode = true",
-        )
+        if use_dialect:
+            needed_for = "dialect = true"
+        elif nameless_on:
+            needed_for = "nameless_bytecode = true"
+        else:
+            needed_for = "encrypt_strings = true"
+        binary = find_dialect_editor(godot_ver, environ=env, cache_dir=cache, needed_for=needed_for)
     else:
         binary = find_godot_bin(env)
     export_path = preset.get("export_path") or ""
@@ -576,6 +630,14 @@ def export_preset(
     child_env.pop(NAMELESS_ENV, None)
     if nameless_on:
         child_env[NAMELESS_ENV] = "1"
+    # The string key, likewise only for a project that opted in, and only in the
+    # editor's environment for this one run (DESIGN.md §18.5).
+    child_env.pop(STRINGS_ENV, None)
+    plain_strings = _production_plain_strings(cfg)
+    if strings_on:
+        child_env[STRINGS_ENV] = format_strings_env(
+            string_key_for_secret(secret, godot_ver, key_epoch=epoch), plain_strings
+        )
     dialect_magic = 0
     if use_dialect:
         # The shared editor's magic and index field order, for this export only
@@ -710,6 +772,20 @@ def export_preset(
             key_epoch=epoch,
             binary=binary,
         )
+    if strings_on:
+        if artifact.suffix.lower() == ".zip":
+            raise UserError(
+                "encrypt_strings does not support .zip exports yet; export a .pck", NEXT_EXPORT
+            )
+        _require_encrypted_strings(
+            verify_target(artifact, use_dialect=use_dialect, secret=secret, godot_tag=godot_ver),
+            use_dialect=use_dialect,
+            secret=secret,
+            godot_tag=godot_ver,
+            key_epoch=epoch,
+            binary=binary,
+            plain_strings=plain_strings,
+        )
     mangle_summary = ""
     if mangle_on:
         from fortressgd.core.mangle_report import analyze_project, summary_line
@@ -756,6 +832,7 @@ def export_preset(
         "export_path": out_path or export_path,
         "dialect": "1" if use_dialect else "0",
         "nameless_bytecode": "1" if nameless_on else "0",
+        "encrypt_strings": "1" if strings_on else "0",
         "export_mode": "export-pack" if use_dialect else "export-release",
         "mangle_scripts": "1" if mangle_on else "0",
         "minify_shaders": "1" if minify_on else "0",

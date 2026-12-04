@@ -1,13 +1,15 @@
 """Assemble fortressgd_gen.cpp for generator v2 (DESIGN.md §18.3).
 
-The six functions declared in fortressgd_gen_api.h are defined here, each from a
+The functions declared in fortressgd_gen_api.h are defined here, each from a
 per-build op chain (fortressgd/generator/emit.py). The plaintext values are the
 exact outputs of the v1 derivations, so a template built from this file opens the
 same packs `fortressgd export` produces: the pack AES key is
 FGD-KDF-1(secret, salt), and the magic, index permutation, opcode tables and
-public key match dialect.py / opcode_map.py / pack_sign.py.
+public key match dialect.py / opcode_map.py / pack_sign.py. The string key
+(fgd_string_key, #19) is core/string_table.py's, which the shared editor encrypts
+string constants with.
 
-The key is split into 3-8 pieces, each stored under its own chain in a separately
+Each key is split into 3-8 pieces, each stored under its own chain in a separately
 named array and reassembled in generated order. Function definition order comes
 from the code stream too. None of the generated code holds the secret, the salt
 or the signing seed; it holds only what the v1 header already did, encoded
@@ -23,6 +25,7 @@ import struct
 from fortressgd.core.kdf import fgd_kdf_1
 from fortressgd.core.pack_sign import public_key_for_secret
 from fortressgd.core.secret import SECRET_BYTES
+from fortressgd.core.string_table import string_key_for_secret
 from fortressgd.generator.codeseed import CodeStream, derive_code_seed
 from fortressgd.generator.dialect import (
     derive_dialect_salt,
@@ -64,6 +67,7 @@ def plaintext_values(
         "opcode_map": bytes(omap),
         "opcode_unmap": bytes(ounmap),
         "pubkey": pubkey,
+        "string_key": string_key_for_secret(secret, godot_tag, dialect_seed, key_epoch),
     }
 
 
@@ -72,6 +76,23 @@ def _decoder(stream: CodeStream, name: str, plain: bytes, info: bytes) -> str:
     chain = build_chain(inner, len(plain))
     load_order = inner.permutation(len(plain))  # order the encoded bytes are copied in
     return emit_decode_fn(name, plain, chain, load_order)
+
+
+def _key_pieces(
+    stream: CodeStream, decoders: list[tuple[str, str]], key: bytes, prefix: str, info: bytes
+) -> list[tuple[str, int]]:
+    """Split a 32-byte key into 3-8 pieces of per-build sizes, add a decode function
+    for each to ``decoders``, and return (function name, offset in the key) in order."""
+    n_pieces = stream.randrange(MIN_KEY_PIECES, MAX_KEY_PIECES)
+    sizes = stream.split_sizes(KEY_LEN, n_pieces)
+    pieces: list[tuple[str, int]] = []
+    ofs = 0
+    for i, sz in enumerate(sizes):
+        name = "{0}{1}".format(prefix, i)
+        decoders.append((name, _decoder(stream, name, key[ofs : ofs + sz], info + b"%d" % i)))
+        pieces.append((name, ofs))
+        ofs += sz
+    return pieces
 
 
 def render_gen_cpp(
@@ -85,22 +106,11 @@ def render_gen_cpp(
     seed = derive_code_seed(secret, godot_tag, key_epoch)
     stream = CodeStream(seed, b"fortressgd.gen.cpp|" + godot_tag.encode("utf-8"))
 
-    # Split the key into pieces with per-build sizes.
-    n_pieces = stream.randrange(MIN_KEY_PIECES, MAX_KEY_PIECES)
-    sizes = stream.split_sizes(KEY_LEN, n_pieces)
-    offsets = []
-    off = 0
-    for s in sizes:
-        offsets.append(off)
-        off += s
-
     # Build every static decode function. (name, source, caller-site info)
     decoders: list[tuple[str, str]] = []
-    key_pieces: list[tuple[str, int]] = []  # (fn name, offset)
-    for i, (sz, ofs) in enumerate(zip(sizes, offsets)):
-        name = "fgd__k{0}".format(i)
-        decoders.append((name, _decoder(stream, name, v["key"][ofs : ofs + sz], b"key%d" % i)))
-        key_pieces.append((name, ofs))
+    # Each key is split into pieces with per-build sizes: (fn name, offset).
+    key_pieces = _key_pieces(stream, decoders, v["key"], "fgd__k", b"key")
+    string_key_pieces = _key_pieces(stream, decoders, v["string_key"], "fgd__s", b"skey")
     decoders.append(("fgd__magic", _decoder(stream, "fgd__magic", struct.pack("<I", v["magic"]), b"magic")))
     decoders.append(("fgd__perm", _decoder(stream, "fgd__perm", v["index_perm"], b"perm")))
     decoders.append(("fgd__omap", _decoder(stream, "fgd__omap", v["opcode_map"], b"omap")))
@@ -127,12 +137,13 @@ def render_gen_cpp(
         lines.append(decoders[idx][1])
         lines.append("")
 
-    # fgd_derive_key: reassemble the pieces into the 32-byte key.
-    lines.append("void fgd_derive_key(uint8_t r_key[32]) {")
-    for name, ofs in key_pieces:
-        lines.append("\t{0}(r_key + {1});".format(name, ofs))
-    lines.append("}")
-    lines.append("")
+    # fgd_derive_key / fgd_string_key: reassemble the pieces into each 32-byte key.
+    for api, pieces in (("fgd_derive_key", key_pieces), ("fgd_string_key", string_key_pieces)):
+        lines.append("void {0}(uint8_t r_key[32]) {{".format(api))
+        for name, ofs in pieces:
+            lines.append("\t{0}(r_key + {1});".format(name, ofs))
+        lines.append("}")
+        lines.append("")
 
     lines.append("uint32_t fgd_pack_magic() {")
     lines.append("\tuint8_t b[4];")

@@ -1,4 +1,5 @@
-"""Verify: stock GDPC leak-check, dialect parse, byte scan, nameless bytecode, pack signatures."""
+"""Verify: stock GDPC leak-check, dialect parse, byte scan, nameless bytecode,
+encrypted string constants, pack signatures."""
 
 from __future__ import annotations
 
@@ -45,6 +46,7 @@ from fortressgd.core.pack_sign import (
     read_reserved_signature,
     verify_index,
 )
+from fortressgd.core.string_table import check_gdsc_strings, string_key_for_secret
 
 
 # magic, version, major, minor, patch (u32 each), then pack flags.
@@ -73,6 +75,8 @@ def verify_artifact(
     sign_packs: bool = False,
     key_epoch: int = 0,
     executable: Path | None = None,
+    encrypt_strings: bool = False,
+    plain_strings: Sequence[str] = (),
 ) -> VerifyResult:
     """
     List packed paths and report §6.3 leaks.
@@ -80,6 +84,9 @@ def verify_artifact(
     dialect=False: stock GDPC listing (Phase 1).
     dialect=True: FortressGD dialect + derived key must succeed; stock GDPC must fail.
     nameless_bytecode: fail if packed .gdc still has debug name tables.
+    encrypt_strings: fail if a packed .gdc holds a String, StringName or NodePath
+    constant as text (other than plain_strings), or an encrypted one that does not
+    decrypt with the build's string key.
     sign_packs: require a valid Ed25519 signature over the pack index.
     executable: also byte-scan this file (the game executable) like the artifact.
 
@@ -170,6 +177,24 @@ def verify_artifact(
             lines = ["debug name tables in packed .gdc (nameless_bytecode) in {0}".format(artifact.name)]
             for gdc_path in named:
                 lines.append("  {0}".format(gdc_path))
+            raise VerifyError("\n".join(lines), NEXT_DOCTOR)
+
+    if encrypt_strings:
+        if secret is None or not godot_tag:
+            raise PackError(
+                "encrypt_strings verify requires the project secret and godot tag",
+                NEXT_VERIFY,
+            )
+        problems = string_literal_problems(
+            data,
+            listing,
+            body_key,
+            string_key_for_secret(secret, godot_tag, key_epoch=key_epoch),
+            plain_strings,
+        )
+        if problems:
+            lines = ["string literals not encrypted in packed .gdc (encrypt_strings) in {0}".format(artifact.name)]
+            lines.extend("  " + line for line in problems)
             raise VerifyError("\n".join(lines), NEXT_DOCTOR)
 
     if sign_packs:
@@ -358,6 +383,48 @@ def named_gdc_paths(data: bytes, listing: PackListing, aes_key: bytes | None) ->
     return named
 
 
+def string_literal_problems(
+    data: bytes,
+    listing: PackListing,
+    aes_key: bytes | None,
+    string_key: bytes,
+    plain_strings: Sequence[str] = (),
+) -> list[str]:
+    """
+    One line per packed .gdc whose string constants are not all encrypted under
+    ``string_key`` (encrypt_strings, #19): constants stored as text that
+    plain_strings does not list, and encrypted constants that do not decrypt and
+    check. The lines give counts, never a constant's text: a leaked literal must
+    not reach a CI log either.
+    """
+    problems: list[str] = []
+    for item in listing.files:
+        if not item.path.lower().endswith(".gdc"):
+            continue
+        blob = _packed_body(data, listing, item, aes_key, ".gdc for encrypt_strings")
+        try:
+            counts = check_gdsc_strings(blob, string_key, plain_strings)
+        except CompressedGdscError as exc:
+            raise VerifyError(
+                "packed .gdc uses Compressed binary tokens ({0}); encrypt_strings verify needs "
+                "Python 3.14+ or the preset's GDScript Export Mode set to Binary tokens".format(item.path),
+                NEXT_DOCTOR,
+            ) from exc
+        except (ValueError, struct.error) as exc:
+            raise VerifyError(
+                "cannot decode {0} for encrypt_strings: {1}".format(item.path, exc), NEXT_DOCTOR
+            ) from exc
+        if counts.leaked:
+            problems.append("{0}: {1} string constant(s) as plain text".format(item.path, counts.leaked))
+        if counts.bad:
+            problems.append(
+                "{0}: {1} encrypted string constant(s) that do not decrypt with this build's string key".format(
+                    item.path, counts.bad
+                )
+            )
+    return problems
+
+
 def _filter_patterns(cfg: dict, key: str) -> list[str]:
     filters = cfg.get("filters") or {}
     values = filters.get(key) or []
@@ -369,7 +436,11 @@ def _filter_patterns(cfg: dict, key: str) -> list[str]:
 def config_needs_secret(cfg: dict) -> bool:
     """True when verify cannot run without the project secret for this config."""
     production = cfg.get("production") or {}
-    return bool(production.get("dialect", False)) or bool(production.get("sign_packs", False))
+    return (
+        bool(production.get("dialect", False))
+        or bool(production.get("sign_packs", False))
+        or bool(production.get("encrypt_strings", False))
+    )
 
 
 def verify_with_config(
@@ -402,6 +473,8 @@ def verify_with_config(
         sign_packs=bool(production.get("sign_packs", False)),
         key_epoch=key_epoch(cfg),
         executable=executable,
+        encrypt_strings=bool(production.get("encrypt_strings", False)),
+        plain_strings=[s for s in production.get("plain_strings") or [] if isinstance(s, str)],
     )
     if result.leaks or result.scan_hits:
         raise format_verify_leaks(result)

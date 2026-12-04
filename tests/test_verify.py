@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 import tempfile
 import unittest
@@ -12,6 +13,11 @@ from fortressgd.core.gdc import (
     FGDN_MAGIC,
     GDSC_MAGIC,
     TOKENIZER_VERSION,
+    VARIANT_INT,
+    VARIANT_NODE_PATH,
+    VARIANT_PACKED_BYTE_ARRAY,
+    VARIANT_STRING,
+    VARIANT_STRING_NAME,
     encode_gdsc,
     encode_ident_entry,
     encode_identifier_token,
@@ -29,6 +35,13 @@ from fortressgd.core.pack_dialect import (
 )
 from fortressgd.core.pack_sign import apply_signature, public_key_for_secret, sign_index, verify_index
 from fortressgd.core.secret import generate_secret_hex, read_secret_file, secret_bytes_from_hex
+from fortressgd.core.string_table import (
+    KIND_NODE_PATH,
+    KIND_STRING,
+    KIND_STRING_NAME,
+    encrypt_constant,
+    string_key_for_secret,
+)
 from tests.gdpc_fixture import embed_exe, make_gdpc
 from tests.support import run_fortressgd, write_godot_stub
 
@@ -415,7 +428,16 @@ class VerifyCliTests(unittest.TestCase):
             self.assertEqual(codes_clean, [0, 0])
             self.assertEqual(codes_leak, [2, 2])
 
-    def _enable_flags(self, root, *, nameless: bool = False, sign_packs: bool = False, dialect: bool | None = None) -> None:
+    def _enable_flags(
+        self,
+        root,
+        *,
+        nameless: bool = False,
+        sign_packs: bool = False,
+        dialect: bool | None = None,
+        encrypt_strings: bool = False,
+        plain_strings: list[str] | None = None,
+    ) -> None:
         path = root / ".fortressgd.toml"
         text = path.read_text(encoding="utf-8") if path.is_file() else default_toml_text()
         if dialect is False:
@@ -426,6 +448,10 @@ class VerifyCliTests(unittest.TestCase):
             text = text.replace("nameless_bytecode = false", "nameless_bytecode = true")
         if sign_packs:
             text = text.replace("sign_packs = false", "sign_packs = true")
+        if encrypt_strings:
+            text = text.replace("encrypt_strings = false", "encrypt_strings = true")
+        if plain_strings is not None:
+            text = text.replace("plain_strings = []", "plain_strings = {0}".format(json.dumps(plain_strings)))
         path.write_text(text, encoding="utf-8")
 
     def test_nameless_identifier_tokens_require_fgdn_before_tokens(self) -> None:
@@ -557,6 +583,117 @@ class VerifyCliTests(unittest.TestCase):
     def _compressed_gdsc(self, contents: bytes, frame: bytes | None = None) -> bytes:
         body = frame if frame is not None else b"\x28\xb5\x2f\xfd" + b"\x00" * 8
         return GDSC_MAGIC + struct.pack("<II", TOKENIZER_VERSION, len(contents)) + body
+
+    # ------------------------------------------------------------ encrypt_strings (#19)
+
+    _LITERALS = [
+        (VARIANT_STRING, "FortressGD sample project"),
+        (VARIANT_STRING_NAME, "on_hit"),
+        (VARIANT_NODE_PATH, "../Player:position"),
+        (VARIANT_INT, 64),
+    ]
+
+    def _strings_gdc(self, key: bytes | None, keep: tuple[str, ...] = ()) -> bytes:
+        """main.gdc with _LITERALS, encrypted under ``key`` (None: as text)."""
+        kinds = {VARIANT_STRING: KIND_STRING, VARIANT_STRING_NAME: KIND_STRING_NAME, VARIANT_NODE_PATH: KIND_NODE_PATH}
+        constants = []
+        for vtype, value in self._LITERALS:
+            if key is not None and vtype in kinds and value not in keep:
+                constants.append((VARIANT_PACKED_BYTE_ARRAY, encrypt_constant(key, kinds[vtype], value)))
+            else:
+                constants.append((vtype, value))
+        return encode_gdsc(["health"], token_line_count=1, constants=constants)
+
+    def _strings_project(self, root: Path, plain: list[str] | None = None) -> tuple[bytes, bytes]:
+        secret = self._derived_key_project(root)
+        self._enable_flags(root, dialect=False, encrypt_strings=True, plain_strings=plain)
+        return secret, dialect_key_for_secret(secret, "4.6.2")
+
+    def test_encrypt_strings_verify(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret, key = self._strings_project(root)
+            skey = string_key_for_secret(secret, "4.6.2")
+            cases = (
+                ("encrypted", self._strings_gdc(skey), 0, None),
+                ("plain", self._strings_gdc(None), 2, "main.gdc: 3 string constant(s) as plain text"),
+                ("one plain", self._strings_gdc(skey, keep=("on_hit",)), 2, "main.gdc: 1 string constant(s) as plain text"),
+                (
+                    "other key",
+                    self._strings_gdc(string_key_for_secret(secret, "4.6.2", key_epoch=1)),
+                    2,
+                    "main.gdc: 3 encrypted string constant(s) that do not decrypt with this build's string key",
+                ),
+                ("pack key", self._strings_gdc(key), 2, "do not decrypt with this build's string key"),
+            )
+            for name, body, code, message in cases:
+                with self.subTest(case=name):
+                    pck = self._nameless_encrypted_pack(root, body, key=key)
+                    proc = run_fortressgd("verify", str(pck), cwd=root)
+                    combined = proc.stdout + proc.stderr
+                    self.assertEqual(proc.returncode, code, combined)
+                    if message:
+                        self.assertIn("string literals not encrypted in packed .gdc (encrypt_strings)", combined)
+                        self.assertIn(message, combined)
+                    # Counts only: a leaked literal must not reach a CI log.
+                    for _vtype, value in self._LITERALS:
+                        if isinstance(value, str):
+                            self.assertNotIn(value, combined)
+                    self.assertNotIn(skey.hex(), combined)
+
+    def test_encrypt_strings_off_accepts_plain_literals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret = self._derived_key_project(root)
+            self._enable_flags(root, dialect=False)
+            key = dialect_key_for_secret(secret, "4.6.2")
+            pck = self._nameless_encrypted_pack(root, self._strings_gdc(None), key=key)
+            proc = run_fortressgd("verify", str(pck), cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_encrypt_strings_plain_strings_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            secret, key = self._strings_project(root, plain=["on_hit"])
+            skey = string_key_for_secret(secret, "4.6.2")
+            pck = self._nameless_encrypted_pack(root, self._strings_gdc(skey, keep=("on_hit",)), key=key)
+            proc = run_fortressgd("verify", str(pck), cwd=root)
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            # The allowlist matches whole texts only.
+            pck = self._nameless_encrypted_pack(
+                root, self._strings_gdc(skey, keep=("on_hit", "../Player:position")), key=key
+            )
+            proc = run_fortressgd("verify", str(pck), cwd=root)
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertIn("1 string constant(s) as plain text", proc.stdout + proc.stderr)
+
+    def test_encrypt_strings_without_secret_exits_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._strings_project(root)
+            pck = root / "game.pck"
+            pck.write_bytes(make_gdpc(["main.tscn", "main.gdc"], contents={"main.gdc": self._strings_gdc(None)}))
+            (root / ".fortressgd.secret").unlink()
+            proc = run_fortressgd("verify", str(pck), cwd=root)
+            combined = proc.stdout + proc.stderr
+            self.assertNotEqual(proc.returncode, 0, combined)
+            self.assertIn("secret", combined)
+
+    @unittest.skipIf(_HAVE_ZSTD, "zstd available; compressed .gdc decodes instead")
+    def test_encrypt_strings_compressed_gdc_message(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._strings_project(root)
+            pck = root / "game.pck"
+            pck.write_bytes(
+                make_gdpc(["main.tscn", "main.gdc"], contents={"main.gdc": self._compressed_gdsc(b"\x00" * 32)})
+            )
+            proc = run_fortressgd("verify", str(pck), cwd=root)
+            combined = proc.stdout + proc.stderr
+            self.assertEqual(proc.returncode, 2, combined)
+            self.assertIn("encrypt_strings verify needs", combined)
+            self.assertIn("Binary tokens", combined)
+            self.assertIn("main.gdc", combined)
 
     @unittest.skipIf(_HAVE_ZSTD, "zstd available; compressed .gdc decodes instead")
     def test_nameless_compressed_gdc_message(self) -> None:

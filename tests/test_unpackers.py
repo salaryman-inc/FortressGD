@@ -17,6 +17,8 @@ Inputs (docs/ci.md):
 - FORTRESSGD_PROTECTED_PCK: the derived-key (dialect = false) build's pack.
 - FORTRESSGD_DIALECT_PCK: the dialect build's pack.
 - FORTRESSGD_NAMELESS_PCK: a build's pack exported with nameless_bytecode = true.
+- FORTRESSGD_STRINGS_PCK: a build's pack exported with encrypt_strings = true and
+  nameless_bytecode = false, so the decompiler gets as far as it can.
 - FORTRESSGD_UNPACKER_PROJECT: the project both were exported from, with its
   secret, so the tests know which paths and scripts the packs hold.
 """
@@ -285,6 +287,28 @@ class GdreTests(unittest.TestCase):
         out, log = self._recover_restocked(data, listing, key, project.godot_tag)
         self.assertEqual(_recovered(out, listing), [], msg="GDRE decompiled nameless bytecode:\n" + log[-4000:])
         self.assertFalse(_any_text_with(out, "*.gd", MARKER), msg=log[-4000:])
+
+    def test_decompiled_bytecode_holds_no_string_literal(self) -> None:
+        # #19: with the pack layer removed (the build's key in hand) and the names
+        # kept, the stock decompiler still turns the bytecode back into GDScript,
+        # but each string literal comes out as a PackedByteArray of ciphertext.
+        from tests.strings_check import check_pack
+
+        pack = _input(self, "FORTRESSGD_STRINGS_PCK")
+        project = _project(self)
+        data = pack.read_bytes()
+        # Fails unless every string constant really is encrypted and MARKER is one
+        # of them, so this test cannot pass on a stock export by mistake.
+        check_pack(
+            data, secret=project.secret, godot_tag=project.godot_tag, key_epoch=project.key_epoch,
+            expect="encrypted", literals=[MARKER],
+        )
+        listing, key = _open_pack(data, project)
+        out, log = self._recover_restocked(data, listing, key, project.godot_tag)
+        # The positive half: GDRE did decompile every script.
+        self.assertEqual(_recovered(out, listing), _scripts(listing), msg=log[-4000:])
+        self.assertTrue(_any_text_with(out, "*.gd", "PackedByteArray("), msg=log[-4000:])
+        self.assertFalse(_any_text_with(out, "*", MARKER), msg="GDRE recovered a string literal:\n" + log[-4000:])
 
     def test_cannot_list_a_dialect_pack(self) -> None:
         from fortressgd.core.pack import find_gdpc_offset

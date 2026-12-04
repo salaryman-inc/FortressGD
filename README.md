@@ -51,6 +51,12 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Packed `.gdc` has empty stock identifier and line tables; the names and line starts the engine needs live in an `FGDN` block that stock tools do not read
 - Written by the shared FortressGD export editor, with or without the dialect; `export` and `verify` fail if the stock tables are still present
 
+**Encrypted string literals** (off by default)
+
+- Every string, `StringName` and `NodePath` literal in packed `.gdc` is stored encrypted with a per-build key; the template decrypts them when it loads a script, so the VM and its hot path are unchanged
+- Even with the pack layer removed, a decompiler finds each literal as ciphertext; `plain_strings` lists literals to keep readable
+- Written by the shared FortressGD export editor, with or without the dialect; `export` and `verify` fail if a literal is still text
+
 **Pack signatures** (off by default)
 
 - Ed25519 signature over the pack index
@@ -285,29 +291,32 @@ call("public_mod_hook")
 
 See [`docs/agent-rules.md`](docs/agent-rules.md).
 
-### Nameless bytecode and pack signatures
+### Nameless bytecode, encrypted string literals and pack signatures
 
-Both stay **off** until you opt in.
+All stay **off** until you opt in.
 
 - `nameless_bytecode` needs the shared export editor, also with `dialect = false`: `templates build --editor` once per Godot tag (Linux; elsewhere point `FORTRESSGD_EDITOR` at a patched editor). `export` sets `FORTRESSGD_NAMELESS=1` for that one run, and the editor then writes bytecode without the stock tables. With `dialect = false` it runs `--export-release` and writes the same stock-format pack the official editor would. `export` fails if the bytecode it gets back still has the tables, for example from the official editor or a shared editor built by FortressGD 0.2.0 or earlier. Every FortressGD template can load nameless bytecode, so toggling it needs no template rebuild.
+- `encrypt_strings` needs the shared export editor too, with or without the dialect. `export` passes the build's string key in `FORTRESSGD_STRINGS` for that one run, and the editor stores every string, `StringName` and `NodePath` constant encrypted; the template decrypts them when it loads the script. List literals that must stay readable in `plain_strings` (exact text). `export` fails if a literal comes back as text, for example from the official editor or a shared editor built before this option existed. Templates built by an earlier FortressGD cannot decrypt the literals: rebuild templates (their names end in `-g6`) and the shared editor before turning it on. Scenes and resources are not touched, the ciphertext is as long as the text, and equal literals encrypt the same way. A runtime memory dump still reads them (DESIGN.md §8.4).
 - `sign_packs` needs the signature-required template variant (its name ends in `-sig`). Rebuild templates after turning it on: `templates build` reads `sign_packs` from `.fortressgd.toml` (or pass `--require-signature`; the GitHub Action takes `sign_packs: "true"`). That template refuses packs whose index signature is missing, zeroed, or invalid, including encrypted packs. `export` signs the pack and fails if only the non-`-sig` template is cached. Encrypted sparse bundles (Godot 4.7) cannot be signed.
 
 ```toml
 [production]
+encrypt_strings = true
 nameless_bytecode = true
+plain_strings = []
 sign_packs = true
 ```
 
 ```bash
-fortressgd templates build --editor --godot 4.6.2      # for nameless_bytecode
+fortressgd templates build --editor --godot 4.6.2      # for nameless_bytecode and encrypt_strings
 fortressgd templates build --godot 4.6.2 --platform linux
 fortressgd export --preset Linux
 fortressgd verify build/game.pck
 ```
 
-`verify` then fails if packed `.gdc` still has debug name tables, or if the Ed25519 index signature is missing or invalid.
+`verify` then fails if packed `.gdc` still has debug name tables, holds a string literal as text, or if the Ed25519 index signature is missing or invalid.
 
-With `nameless_bytecode = true`, set the preset's GDScript Export Mode to **Binary tokens** unless CI runs Python 3.14+: `verify` decodes "Compressed binary tokens" (ZSTD) only with Python 3.14's `compression.zstd`, and otherwise fails with that reason rather than passing unchecked. Encrypted `.gdc` bodies are decrypted with the project secret before the check.
+With `nameless_bytecode = true` or `encrypt_strings = true`, set the preset's GDScript Export Mode to **Binary tokens** unless CI runs Python 3.14+: `verify` decodes "Compressed binary tokens" (ZSTD) only with Python 3.14's `compression.zstd`, and otherwise fails with that reason rather than passing unchecked. Encrypted `.gdc` bodies are decrypted with the project secret before the check.
 
 ### Templates and build images
 
@@ -337,10 +346,12 @@ godot = "4.6.2"
 [production]
 allow_dotnet_unprotected = false
 dialect = true
+encrypt_strings = false
 key_epoch = 0
 mangle_scripts = true
 minify_shaders = false
 nameless_bytecode = false
+plain_strings = []
 sign_packs = false
 verify_on_export = true
 
@@ -370,11 +381,13 @@ cache_dir = "~/.cache/fortressgd"
 | `godot` | Engine tag: `4.6.2` or `4.7.2` (`4.7` / `4.7.x` are aliases for 4.7.2). `doctor` rejects tags without a patch folder. |
 | `production.allow_dotnet_unprotected` | Keep false (the default when absent). `doctor` and `export` refuse a .NET project unless it is true; with true they warn and continue. Set it only for a project that is detected as .NET but does not rely on C#, such as a leftover `.godot/mono` folder, or if you accept the gaps listed in [#44](https://github.com/salaryman-inc/FortressGD/issues/44). |
 | `production.dialect` | Per-secret pack magic + index layout. |
+| `production.encrypt_strings` | Store string, `StringName` and `NodePath` literals in packed `.gdc` encrypted with a per-build key; the template decrypts them when it loads a script. Off by default. Needs the shared export editor and templates built by this version. See DESIGN.md §8.4. |
 | `production.mangle_scripts` | Rename identifiers and strip debug statements. |
 | `production.minify_shaders` | Pack `.gdshader` / `.gdshaderinc` without comments, indentation, blank lines or needless spaces. Line breaks, directives and names stay. Off by default. A shader with an unterminated `/*` fails the export. See DESIGN.md §9.1. |
 | `production.nameless_bytecode` | Omit stock `.gdc` debug name tables. |
+| `production.plain_strings` | With `encrypt_strings`: literals to leave as plain text, each matched against a literal's whole text. Default `[]`. |
 | `production.sign_packs` | Ed25519 signature over the pack index. |
-| `production.key_epoch` | Integer, default `0`. Changes only the pack AES key; the pack format, signing key and mangled names stay the same. Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. |
+| `production.key_epoch` | Integer, default `0`. Changes only the pack AES key (and the `encrypt_strings` key); the pack format, signing key and mangled names stay the same. Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. |
 | `production.verify_on_export` | Keep true (the default when absent). `export` then runs the same check as `fortressgd verify` on the artifact, or on the `<name>.pck` next to an executable without an embedded pack, and exits 2 on a leak. `.zip` exports are not supported yet. |
 | `filters.exclude` | Extra exclude globs (forced excludes still apply). |
 | `filters.include` | Allowlist that overrides a forced exclude. |

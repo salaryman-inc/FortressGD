@@ -80,6 +80,20 @@ class ChainRoundTripTests(unittest.TestCase):
         plain = bytes(range(32))
         self.assertNotEqual(encode_value(plain, chain), plain)
 
+    def test_every_chain_has_a_keyed_op(self) -> None:
+        # Rotations alone can add up to 8 bits and store the value as it is: the
+        # code seed of one build turned a message's chain into four rotations
+        # (3 right, 2 left, 4, 5 left) and its text sat in the source as plain bytes.
+        plain = b"Pack signature required, but this pack format has no signature field."
+        for trial in range(3000):
+            chain = build_chain(CodeStream(self.seed, b"keyed|%d" % trial), len(plain))
+            self.assertTrue(any(isinstance(op, (XorKey, AddKey, Sbox)) for op in chain), trial)
+            stored = encode_value(plain, chain)
+            self.assertEqual(decode_value(stored, chain), plain)
+            self.assertFalse(any(plain[i : i + 8] in stored for i in range(len(plain) - 7)), trial)
+        rotations = [Rotate(3, 0), Rotate(6, 0), Rotate(4, 0), Rotate(3, 0)]
+        self.assertEqual(encode_value(plain, rotations), plain)  # why a keyed op is needed
+
     def test_build_chain_rejects_bad_length(self) -> None:
         with self.assertRaises(ValueError):
             build_chain(CodeStream(self.seed), 0)

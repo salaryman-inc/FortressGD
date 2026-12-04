@@ -19,10 +19,12 @@ ALLOWED_KEYS: dict[str, frozenset[str]] = {
         {
             "allow_dotnet_unprotected",
             "dialect",
+            "encrypt_strings",
             "key_epoch",
             "mangle_scripts",
             "minify_shaders",
             "nameless_bytecode",
+            "plain_strings",
             "sign_packs",
             "verify_on_export",
         }
@@ -162,6 +164,15 @@ def validate(data: dict[str, Any], *, source: str = ".fortressgd.toml") -> dict[
                         "{0}: production.key_epoch must be an integer from 0 to {1}".format(
                             source, MAX_KEY_EPOCH
                         ),
+                        NEXT_DOCTOR,
+                    )
+                continue
+            if k == "plain_strings":
+                # Literals encrypt_strings leaves plain (#19). Each is matched
+                # whole against a constant's text; "" would match nothing useful.
+                if not _is_str_list(v) or not all(v):
+                    raise ConfigError(
+                        "{0}: production.plain_strings must be an array of non-empty strings".format(source),
                         NEXT_DOCTOR,
                     )
                 continue

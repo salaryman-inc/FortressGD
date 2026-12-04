@@ -129,6 +129,9 @@ class Sbox(Op):
 
 
 OP_KINDS = ("xor", "add", "rot", "perm", "sbox")
+# Ops whose effect depends on per-build key material, not only on bit positions.
+KEYED_KINDS = ("xor", "add", "sbox")
+KEYED_OPS = (XorKey, AddKey, Sbox)
 
 # How many equivalent C++ forms ``emit.py`` can emit for each kind. ``build_chain``
 # draws one of them per op; ``emit.py`` must provide exactly this many (a test
@@ -164,18 +167,23 @@ def build_chain(stream: CodeStream, length: int, min_ops: int = 3, max_ops: int 
     if length <= 0:
         raise ValueError("length must be positive")
     n_ops = stream.randrange(min_ops, max_ops)
-    chain: list[Op] = []
-    for _ in range(n_ops):
-        kind = stream.choice(OP_KINDS)
-        form = stream.randbelow(OP_FORM_COUNTS[kind])
-        if kind == "xor":
-            chain.append(XorKey(stream.read(length), form))
-        elif kind == "add":
-            chain.append(AddKey(stream.read(length), form))
-        elif kind == "rot":
-            chain.append(Rotate(stream.randrange(1, 7), form))
-        elif kind == "perm":
-            chain.append(PermPos(tuple(stream.permutation(length)), form))
-        else:  # sbox
-            chain.append(Sbox(bytes(stream.permutation(256)), form))
+    chain = [_draw_op(stream, length, stream.choice(OP_KINDS)) for _ in range(n_ops)]
+    if not any(isinstance(op, KEYED_OPS) for op in chain):
+        # Rotations and position permutations keep every byte's bits, and rotations
+        # that add up to 8 leave the value as it was: such a chain stored a message
+        # as plain text. Every chain gets at least one keyed op.
+        chain.append(_draw_op(stream, length, stream.choice(KEYED_KINDS)))
     return chain
+
+
+def _draw_op(stream: CodeStream, length: int, kind: str) -> Op:
+    form = stream.randbelow(OP_FORM_COUNTS[kind])
+    if kind == "xor":
+        return XorKey(stream.read(length), form)
+    if kind == "add":
+        return AddKey(stream.read(length), form)
+    if kind == "rot":
+        return Rotate(stream.randrange(1, 7), form)
+    if kind == "perm":
+        return PermPos(tuple(stream.permutation(length)), form)
+    return Sbox(bytes(stream.permutation(256)), form)

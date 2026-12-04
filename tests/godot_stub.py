@@ -20,6 +20,13 @@ FORTRESSGD_NAMELESS=1, as the shared editor writes it (#73), unless the stub
 plays an editor that ignores that variable: FGD_STUB_IGNORE_PARAMS=1, or
 FGD_STUB_IGNORE_NAMELESS=1 for a shared editor built before #73.
 
+Its constant table holds STUB_CONSTANTS, the sample script's literals. With
+FORTRESSGD_STRINGS set, as `fortressgd export` sets it for encrypt_strings (#19),
+the String, StringName and NodePath ones are encrypted with the key it carries,
+except those it lists to keep plain, as the shared editor stores them. A malformed
+value exits 2 like the editor. FGD_STUB_IGNORE_PARAMS=1, or
+FGD_STUB_IGNORE_STRINGS=1 for a shared editor built before #19, ignores it.
+
 Environment switches (set by the test before running `fortressgd export`):
 
 - FGD_STUB_FILES: comma-separated packed paths (default "main.tscn,main.gdc").
@@ -40,7 +47,17 @@ import sys
 from pathlib import Path
 
 from fortressgd.core.config import key_epoch, load_path
-from fortressgd.core.gdc import NAMELESS_ENV, encode_gdsc
+from fortressgd.core.gdc import (
+    NAMELESS_ENV,
+    STRING_VARIANTS,
+    VARIANT_FLOAT,
+    VARIANT_INT,
+    VARIANT_NODE_PATH,
+    VARIANT_PACKED_BYTE_ARRAY,
+    VARIANT_STRING,
+    VARIANT_STRING_NAME,
+    encode_gdsc,
+)
 from fortressgd.core.pack import PACK_DIR_ENCRYPTED, PACK_FILE_ENCRYPTED
 from fortressgd.core.pack_dialect import (
     PACK_PARAMS_ENV,
@@ -52,8 +69,51 @@ from fortressgd.core.pack_dialect import (
 )
 from fortressgd.generator.dialect import STOCK_PACK_MAGIC
 from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex
+from fortressgd.core.string_table import STRINGS_ENV, encrypt_constant, parse_strings_env
 from fortressgd.core.templates import concrete_godot_tag
 from tests.gdpc_fixture import make_gdpc
+
+# The literals of a script like testdata/sample_project/main.gd, one of each kind.
+STUB_CONSTANTS = [
+    (VARIANT_STRING, "FortressGD sample project"),
+    (VARIANT_STRING_NAME, "on_hit"),
+    (VARIANT_NODE_PATH, "../Player:position"),
+    (VARIANT_INT, 64),
+    (VARIANT_FLOAT, 0.25),
+]
+_KINDS = {VARIANT_STRING: 1, VARIANT_STRING_NAME: 2, VARIANT_NODE_PATH: 3}
+
+
+def _parse_strings_env(value: str) -> tuple[bytes, set[str]]:
+    """FORTRESSGD_STRINGS the way the editor header parses it; exit 2 if malformed."""
+    try:
+        parsed = parse_strings_env(value)
+    except ValueError:
+        sys.stderr.write("FortressGD: FORTRESSGD_STRINGS is malformed; refusing to write bytecode.\n")
+        raise SystemExit(2)
+    assert parsed is not None
+    key, keep = parsed
+    return key, {text.decode("utf-8") for text in keep}
+
+
+def stub_constants() -> list[tuple[int, object]]:
+    """STUB_CONSTANTS as the editor stores them for this export's environment."""
+    value = os.environ.get(STRINGS_ENV, "")
+    if (
+        not value
+        or os.environ.get("FGD_STUB_IGNORE_PARAMS") == "1"
+        or os.environ.get("FGD_STUB_IGNORE_STRINGS") == "1"
+    ):
+        return list(STUB_CONSTANTS)
+    key, keep = _parse_strings_env(value)
+    out: list[tuple[int, object]] = []
+    for vtype, text in STUB_CONSTANTS:
+        if vtype in STRING_VARIANTS and text not in keep:
+            assert isinstance(text, str)
+            out.append((VARIANT_PACKED_BYTE_ARRAY, encrypt_constant(key, _KINDS[vtype], text)))
+        else:
+            out.append((vtype, text))
+    return out
 
 
 def _output_path(argv: list[str]) -> Path | None:
@@ -85,10 +145,15 @@ def build_pack(root: Path, files: list[str]) -> bytes:
             and os.environ.get("FGD_STUB_IGNORE_PARAMS") != "1"
             and os.environ.get("FGD_STUB_IGNORE_NAMELESS") != "1"
         )
+        constants = stub_constants()
         for f in files:
             if f.lower().endswith(".gdc"):
                 body = encode_gdsc(
-                    ["health", "attack"], nameless=nameless, token_line_count=2, token_count=2
+                    ["health", "attack"],
+                    nameless=nameless,
+                    token_line_count=2,
+                    token_count=2,
+                    constants=constants,
                 )
                 contents[f] = encrypt_fae_directory(body, key, bytes(16))
                 file_flags[f] = PACK_FILE_ENCRYPTED

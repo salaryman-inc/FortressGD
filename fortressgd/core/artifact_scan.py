@@ -5,7 +5,8 @@ Four kinds, each a reason `fortressgd verify` fails:
 - fingerprint: a string that names FortressGD, so an attacker can go straight to
   the matching code in this repository instead of analysing the build.
 - secret-material: the project secret or a key derived from it (mangler key, pack
-  AES key, pack-signing seed), raw or as hex text. Same needles as leakscan.
+  AES key, string key, pack-signing seed), raw or as hex text. Same needles as
+  leakscan.
 - stock-magic: a stock GDPC pack header in a dialect build, matched with the
   format and major-version fields after it, so random ciphertext does not match.
   An executable with an embedded stock pack is caught too. There is no GDSC

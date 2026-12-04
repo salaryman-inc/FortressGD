@@ -22,6 +22,11 @@ void fgd_derive_key(uint8_t r_key[32]) {
 	__builtin_trap();
 }
 
+void fgd_string_key(uint8_t r_key[32]) {
+	(void)r_key;
+	__builtin_trap();
+}
+
 uint32_t fgd_pack_magic() {
 	__builtin_trap();
 }

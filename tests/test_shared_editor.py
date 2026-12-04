@@ -1,5 +1,6 @@
 """The shared export editor (DESIGN.md §18.5): its fixed dialect header, the
-FORTRESSGD_PACK_PARAMS format, the entrypoint's editor target and build_editor.
+FORTRESSGD_PACK_PARAMS format (and FORTRESSGD_NAMELESS, FORTRESSGD_STRINGS), the
+entrypoint's editor target and build_editor.
 
 The editor is built once per Godot tag with patches/common/fortressgd_editor_dialect.h
 installed as core/dialect.gen.h. `fortressgd export` passes each project's pack
@@ -25,6 +26,7 @@ from unittest import mock
 
 from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.pack_dialect import PACK_PARAMS_ENV, format_pack_params, parse_pack_params
+from fortressgd.core.string_table import STRINGS_ENV, format_strings_env, parse_strings_env
 from fortressgd.core.templates import (
     build_editor,
     editor_cache_home,
@@ -93,6 +95,48 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 #endif
+#ifdef FORTRESSGD_STRINGS_EXPORT
+	if (argc > 1 && strcmp(argv[1], "strings") == 0) {
+		// "on <key hex> <kept text hex>...", or "off".
+		const FortressgdStrings &s = fortressgd_strings_export();
+		if (!s.on) {
+			printf("off\n");
+			return 0;
+		}
+		printf("on ");
+		for (int i = 0; i < 32; i++) {
+			printf("%02x", s.key[i]);
+		}
+		uint32_t start = 0;
+		for (uint32_t i = 0; i < s.keep_count; i++) {
+			printf(" ");
+			for (uint32_t j = start; j < s.keep_end[i]; j++) {
+				printf("%02x", s.keep_data[j]);
+			}
+			start = s.keep_end[i];
+		}
+		printf("\n");
+		return 0;
+	}
+	if (argc > 2 && strcmp(argv[1], "keep") == 0) {
+		// 1 if this export keeps argv[2] plain, else 0.
+		const FortressgdStrings &s = fortressgd_strings_export();
+		printf("%d\n", fortressgd_strings_keep(s, (const uint8_t *)argv[2], strlen(argv[2])) ? 1 : 0);
+		return 0;
+	}
+	if (argc > 1 && strcmp(argv[1], "parse-strings") == 0) {
+		// One line per stdin line: 1 if the editor accepts it, else 0.
+		static char line[1024];
+		while (fgets(line, sizeof(line), stdin)) {
+			line[strcspn(line, "\n")] = 0;
+			FortressgdStrings parsed;
+			const int bad = fortressgd_parse_strings(line, &parsed);
+			printf("%d\n", bad == 0 ? 1 : 0);
+			fortressgd_strings_clear(&parsed);
+		}
+		return 0;
+	}
+#endif
 	if (argc > 1 && strcmp(argv[1], "parse") == 0) {
 		// One line per stdin line: 1 if the editor accepts it, else 0.
 		static char line[256];
@@ -141,6 +185,29 @@ MALFORMED = [
 NAMELESS_VALUES = {None: 0, "": 0, "0": 0, "1": 1}
 NAMELESS_MALFORMED = ["2", "10", "01", "true", "yes", " 1", "1 ", "-1"]
 
+# FORTRESSGD_STRINGS values (#19) the editor must refuse, and the Python parser with it.
+_K = "0f" * 32
+STRINGS_MALFORMED = [
+    "0",
+    "1",
+    "1:",
+    "2:" + _K,
+    "1:" + _K[:-1],
+    "1:" + _K + "0",
+    "1:" + _K.upper(),
+    "1:" + _K[:-1] + "g",
+    "1:" + _K + ":",
+    "1:" + _K + ":6",
+    "1:" + _K + ":6g",
+    "1:" + _K + ":61,",
+    "1:" + _K + ":,61",
+    "1:" + _K + ":61,,62",
+    "1:" + _K + ":6A",
+    "1:" + _K + " ",
+    " 1:" + _K,
+    "1:" + _K + ";61",
+]
+
 
 def _secrets(n: int = 64) -> list[bytes]:
     return [hashlib.sha256(b"fortressgd.test.editor|%d" % i).digest() for i in range(n)]
@@ -188,12 +255,14 @@ class EditorHeaderTests(unittest.TestCase):
         shutil.copy2(HEADER, work / "dialect.gen.h")
         (work / "use.cpp").write_text(_USE, encoding="utf-8")
         (work / "main.cpp").write_text(_MAIN, encoding="utf-8")
-        # binaries: as the shared editor is built (FORTRESSGD_NAMELESS_EXPORT);
-        # plain: without that define, as a check that only it reads FORTRESSGD_NAMELESS.
+        # binaries: as the shared editor is built (FORTRESSGD_NAMELESS_EXPORT and
+        # FORTRESSGD_STRINGS_EXPORT); plain: without those defines, as a check that
+        # only they read FORTRESSGD_NAMELESS and FORTRESSGD_STRINGS.
         cls.binaries = {}
         cls.plain = {}
         for cxx in _compilers():
-            for defines, out in ((["-DFORTRESSGD_NAMELESS_EXPORT"], cls.binaries), ([], cls.plain)):
+            shared = ["-DFORTRESSGD_NAMELESS_EXPORT", "-DFORTRESSGD_STRINGS_EXPORT"]
+            for defines, out in ((shared, cls.binaries), ([], cls.plain)):
                 exe = work / "editor-{0}{1}".format(cxx.replace("+", "p"), "-nameless" if defines else "")
                 subprocess.run(
                     [cxx, "-std=c++17", "-O2", "-Wall", "-Werror", *defines, "-I", str(work), "use.cpp", "main.cpp", "-o", str(exe)],
@@ -210,13 +279,21 @@ class EditorHeaderTests(unittest.TestCase):
             self.skipTest("no C++ compiler on PATH")
 
     def _run(
-        self, exe: Path, value: str | None, *args: str, stdin: str | None = None, nameless: str | None = None
+        self,
+        exe: Path,
+        value: str | None,
+        *args: str,
+        stdin: str | None = None,
+        nameless: str | None = None,
+        strings: str | None = None,
     ) -> subprocess.CompletedProcess:
-        env = {k: v for k, v in os.environ.items() if k not in (PACK_PARAMS_ENV, NAMELESS_ENV)}
+        env = {k: v for k, v in os.environ.items() if k not in (PACK_PARAMS_ENV, NAMELESS_ENV, STRINGS_ENV)}
         if value is not None:
             env[PACK_PARAMS_ENV] = value
         if nameless is not None:
             env[NAMELESS_ENV] = nameless
+        if strings is not None:
+            env[STRINGS_ENV] = strings
         return subprocess.run([str(exe), *args], env=env, input=stdin, capture_output=True, text=True, timeout=30)
 
     def test_unset_and_empty_read_and_write_stock_packs(self) -> None:
@@ -283,6 +360,71 @@ class EditorHeaderTests(unittest.TestCase):
                 self.assertIn(PACK_PARAMS_ENV.encode(), self.plain[cxx].read_bytes())
                 run = self._run(self.plain[cxx], None, nameless="malformed")
                 self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_strings_are_off_unless_the_export_sets_them(self) -> None:
+        for cxx, exe in self.binaries.items():
+            for value in (None, ""):
+                with self.subTest(compiler=cxx, value=value):
+                    run = self._run(exe, None, "strings", strings=value)
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(run.stdout.split(), ["off"])
+
+    def test_editor_reads_the_string_key_and_plain_strings_export_passes(self) -> None:
+        keep = ["on_hit", "res://levels/one.tscn", "\u00e9t\u00e9", "a,b:c"]
+        for cxx, exe in self.binaries.items():
+            for secret in _secrets(4):
+                key = hashlib.sha256(secret).digest()
+                for plain in ([], keep):
+                    with self.subTest(compiler=cxx, plain=plain):
+                        value = format_strings_env(key, plain)
+                        run = self._run(exe, None, "strings", strings=value)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        self.assertEqual(
+                            run.stdout.split(), ["on", key.hex()] + [t.encode("utf-8").hex() for t in plain]
+                        )
+                        for text in keep + ["on_hi", "on_hitt", "x"]:
+                            run = self._run(exe, None, "keep", text, strings=value)
+                            self.assertEqual(run.stdout.split(), ["1" if text in plain else "0"], text)
+
+    def test_malformed_strings_stop_the_editor_before_any_bytecode(self) -> None:
+        for cxx, exe in self.binaries.items():
+            for value in STRINGS_MALFORMED:
+                with self.subTest(compiler=cxx, value=value):
+                    run = self._run(exe, None, "strings", strings=value)
+                    self.assertEqual(run.returncode, 2)
+                    self.assertEqual(run.stdout, "")
+                    self.assertIn(STRINGS_ENV + " is malformed", run.stderr)
+                    # And before any pack: every file that includes the header checks it.
+                    run = self._run(exe, None, strings=value)
+                    self.assertEqual(run.returncode, 2)
+
+    def test_only_an_editor_built_for_it_reads_strings(self) -> None:
+        # entrypoint.sh checks for the variable's name in the editor binary to prove
+        # that FORTRESSGD_STRINGS_EXPORT reached the compiler.
+        for cxx in self.binaries:
+            with self.subTest(compiler=cxx):
+                self.assertIn(STRINGS_ENV.encode(), self.binaries[cxx].read_bytes())
+                self.assertNotIn(STRINGS_ENV.encode(), self.plain[cxx].read_bytes())
+                run = self._run(self.plain[cxx], None, strings="malformed")
+                self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_cpp_and_python_parsers_accept_the_same_strings_values(self) -> None:
+        good = [format_strings_env(hashlib.sha256(s).digest(), ["x", "on_hit"]) for s in _secrets(4)]
+        cases = good + STRINGS_MALFORMED + ["1:" + _K, "1:" + _K + ":00", "1:" + _K + ":61,6263"]
+        expected = []
+        for text in cases:
+            try:
+                parse_strings_env(text)
+                expected.append("1")
+            except ValueError:
+                expected.append("0")
+        self.assertIn("1", expected)
+        self.assertIn("0", expected)
+        for cxx, exe in self.binaries.items():
+            with self.subTest(compiler=cxx):
+                run = self._run(exe, None, "parse-strings", stdin="".join(c + "\n" for c in cases))
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stdout.split(), expected)
 
     def test_cpp_and_python_parsers_accept_the_same_strings(self) -> None:
         good = [format_pack_params(derive_pack_magic(s, "4.6.2"), derive_index_perm(s, "4.6.2")) for s in _secrets(8)]
@@ -398,10 +540,14 @@ class EditorEntrypointTests(unittest.TestCase):
         code = "\n".join(line for line in entry.splitlines() if not line.lstrip().startswith("#"))
         editor_scons = next(line for line in code.splitlines() if "target=editor" in line)
         self.assertNotIn("production=yes", editor_scons)
-        # The dialect hooks and the nameless save path (#73); no load-side defines.
-        self.assertIn('FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT"', code)
+        # The dialect hooks and the nameless (#73) and string (#19) save paths; no
+        # load-side defines.
+        self.assertIn(
+            'FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT FORTRESSGD_STRINGS_EXPORT"', code
+        )
         self.assertIn('grep -aqF "FORTRESSGD_PACK_PARAMS" "$BIN"', code)
         self.assertIn('grep -aqF "FORTRESSGD_NAMELESS" "$BIN"', code)
+        self.assertIn('grep -aqF "FORTRESSGD_STRINGS" "$BIN"', code)
 
 
 # Runs the shipped entrypoint on the host in place of `docker run`, with the

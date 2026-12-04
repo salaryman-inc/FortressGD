@@ -1,8 +1,9 @@
 """Generator v2 end-to-end: compiled fortressgd_gen.cpp reproduces the v1 values.
 
-The six API functions, compiled from a generated fortressgd_gen.cpp, must return
+The API functions, compiled from a generated fortressgd_gen.cpp, must return
 exactly what `fortressgd export` uses: the pack AES key FGD-KDF-1(secret, salt),
-the dialect magic, the index permutation, the opcode tables and the public key.
+the dialect magic, the index permutation, the opcode tables, the public key and
+the string key (#19).
 If any differs, templates cannot open their own packs. fgd_message() must return
 each message of generator/messages.py, and the binary must not hold their text.
 """
@@ -58,6 +59,10 @@ int main() {
 \t\tfgd_message(id, msg);
 \t\tprintf("[%s]\\n", msg);
 \t}
+\tuint8_t skey[32];
+\tfgd_string_key(skey);
+\tfor (int i = 0; i < 32; i++) printf("%02x", skey[i]);
+\tprintf("\\n");
 \treturn 0;
 }
 """
@@ -78,15 +83,21 @@ class RenderTests(unittest.TestCase):
     def test_defines_the_api_functions(self) -> None:
         src = render_gen_cpp(self.secret, "4.7.2")
         for sig in ("void fgd_derive_key(", "uint32_t fgd_pack_magic(", "void fgd_index_perm(",
-                    "void fgd_opcode_tables(", "void fgd_pack_pubkey("):
+                    "void fgd_opcode_tables(", "void fgd_pack_pubkey(", "void fgd_string_key("):
             self.assertIn(sig, src)
 
     def test_source_has_no_raw_plaintext_values(self) -> None:
-        # The key must never appear verbatim in the generated source.
+        # Neither key may appear verbatim in the generated source.
         src = render_gen_cpp(self.secret, "4.7.2").encode("utf-8")
-        key = plaintext_values(self.secret, "4.7.2")["key"]
-        key_c = ", ".join("0x{0:02x}".format(b) for b in key).encode("ascii")
-        self.assertNotIn(key_c, src)
+        values = plaintext_values(self.secret, "4.7.2")
+        for name in ("key", "string_key"):
+            key = values[name]
+            key_c = ", ".join("0x{0:02x}".format(b) for b in key).encode("ascii")
+            self.assertNotIn(key_c, src, name)
+            self.assertNotIn(key.hex().encode(), src, name)
+            for i in range(0, len(key) - 7, 4):
+                piece = ", ".join("0x{0:02x}".format(b) for b in key[i : i + 8]).encode("ascii")
+                self.assertNotIn(piece, src, name)
 
     def test_source_holds_no_message_text(self) -> None:
         # #20: FortressGD's messages, the KeyDot anchors among them, are encoded
@@ -142,11 +153,12 @@ class RenderTests(unittest.TestCase):
 
     @staticmethod
     def _key_piece_loads(src: str) -> list[list[int]]:
-        """The order each key piece's decode function copies its stored bytes in."""
+        """The order each key piece's decode function copies its stored bytes in
+        (pack key and string key)."""
         orders: list[list[int]] = []
         current: list[int] | None = None
         for line in src.splitlines():
-            if re.match(r"^static void fgd__k\d+\(", line):
+            if re.match(r"^static void fgd__[ks]\d+\(", line):
                 current = []
                 orders.append(current)
             elif line == "}":
@@ -224,6 +236,7 @@ class CompiledEndToEndTests(unittest.TestCase):
         # Each message in id order, then "" for an id past the last.
         expected = ["[{0}]".format(text) for _name, text in MESSAGES] + ["[]"]
         self.assertEqual(lines[6 : 6 + len(expected)], expected, "message mismatch")
+        self.assertEqual(lines[6 + len(expected)], v["string_key"].hex(), "string key mismatch")
         self.assertEqual(len(v["opcode_map"]), FGD_OPCODE_COUNT)
 
     def test_values_match_v1_across_compilers(self) -> None:
@@ -236,15 +249,17 @@ class CompiledEndToEndTests(unittest.TestCase):
                     with self.subTest(compiler=cxx, opt=opt, secret=i):
                         self._run(cxx, opt, secret, "4.6.2", 0)
 
-    def test_key_epoch_changes_only_the_key(self) -> None:
+    def test_key_epoch_changes_only_the_keys(self) -> None:
         secret = os.urandom(SECRET_BYTES)
         v0 = plaintext_values(secret, "4.7.2", None, 0)
         v1 = plaintext_values(secret, "4.7.2", None, 1)
         self.assertNotEqual(v0["key"], v1["key"])
+        self.assertNotEqual(v0["string_key"], v1["string_key"])
+        self.assertNotEqual(v0["key"], v0["string_key"])
         self.assertEqual(v0["magic"], v1["magic"])
         self.assertEqual(v0["opcode_map"], v1["opcode_map"])
         self.assertEqual(v0["pubkey"], v1["pubkey"])
-        # And the compiled epoch-1 build really yields the epoch-1 key.
+        # And the compiled epoch-1 build really yields the epoch-1 keys.
         self._run(_COMPILERS[0], "-O2", secret, "4.7.2", 1)
 
 

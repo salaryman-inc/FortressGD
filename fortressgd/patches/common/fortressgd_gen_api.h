@@ -32,6 +32,12 @@
 // The decoded key lives only in the caller's buffer; wipe it when done.
 void fgd_derive_key(uint8_t r_key[32]);
 
+// Reconstruct the 32-byte string key into r_key: HKDF-SHA256(secret, salt,
+// "fortressgd.strings.aes.v1"), with the pack key's salt. The template decrypts
+// the String, StringName and NodePath constants the shared export editor
+// encrypted with it (0007-string-table.patch, #19). Wipe it when done.
+void fgd_string_key(uint8_t r_key[32]);
+
 // The dialect pack magic (never the stock "GDPC" value 0x43504447).
 uint32_t fgd_pack_magic();
 

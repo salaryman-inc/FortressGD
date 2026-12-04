@@ -45,7 +45,7 @@ FGD_REQUIRE_SIGNATURE="${FGD_REQUIRE_SIGNATURE:-0}"
 FGD_KEY_EPOCH="${FGD_KEY_EPOCH:-0}"
 # Generator version (fortressgd/generator/codeseed.py CODEGEN_VERSION); template
 # names carry it as -g<N> so generators never share a cached template.
-FGD_GENERATOR="${FGD_GENERATOR:-5}"
+FGD_GENERATOR="${FGD_GENERATOR:-6}"
 FGD_TARGET="${FGD_TARGET:-template_release}"
 FGD_MODE="${FGD_MODE:-source}"
 # SCons lto= for templates. Empty keeps Godot's production default (full LTO with
@@ -57,7 +57,7 @@ EDITOR_HEADER_MARK="FORTRESSGD_PACK_PARAMS_ENV"
 # Passed as Godot's lowercase cppdefines option. Godot 4's SConstruct declares only
 # lowercase ccflags/cppdefines; an uppercase CCFLAGS= on the command line is
 # dropped without a warning, and the patches then compile to stock Godot.
-FGD_DEFINES="FORTRESSGD_OPCODE_MAP FORTRESSGD_NAMELESS FORTRESSGD_SIGN_PACKS"
+FGD_DEFINES="FORTRESSGD_OPCODE_MAP FORTRESSGD_NAMELESS FORTRESSGD_STRINGS FORTRESSGD_SIGN_PACKS"
 if [ "$FGD_DIALECT" = "1" ]; then
     FGD_DEFINES="$FGD_DEFINES FORTRESSGD_DIALECT"
 fi
@@ -88,10 +88,11 @@ if [ "$FGD_MODE" = "prebuild" ]; then
 fi
 if [ "$FGD_TARGET" = "editor" ]; then
     # The editor writes packs and bytecode, and never loads the game's bytecode or
-    # checks signatures: it needs the dialect hooks and the nameless save path.
-    # Its magic and field order come from FORTRESSGD_PACK_PARAMS at export time,
-    # and whether it writes nameless bytecode from FORTRESSGD_NAMELESS (#73).
-    FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT"
+    # checks signatures: it needs the dialect hooks and the nameless and string
+    # save paths. Its magic and field order come from FORTRESSGD_PACK_PARAMS at
+    # export time, whether it writes nameless bytecode from FORTRESSGD_NAMELESS
+    # (#73), and the key for encrypted string constants from FORTRESSGD_STRINGS (#19).
+    FGD_DEFINES="FORTRESSGD_DIALECT FORTRESSGD_NAMELESS_EXPORT FORTRESSGD_STRINGS_EXPORT"
     [ "$FGD_PLATFORM" = "linux" ] || err "the shared editor is built for linux only"
 else
     printf '%s\n' "$SECRET_HASH" | grep -Eq '^[0-9a-f]{16}$' || err "FGD_SECRET_HASH must be the 16-hex secret_hash"
@@ -400,11 +401,14 @@ fi
 
 if [ "$FGD_TARGET" = "editor" ]; then
     # FORTRESSGD_DIALECT pulls in the editor header, which reads this variable,
-    # and FORTRESSGD_NAMELESS_EXPORT the code that reads FORTRESSGD_NAMELESS.
+    # FORTRESSGD_NAMELESS_EXPORT the code that reads FORTRESSGD_NAMELESS, and
+    # FORTRESSGD_STRINGS_EXPORT the code that reads FORTRESSGD_STRINGS.
     grep -aqF "FORTRESSGD_PACK_PARAMS" "$BIN" \
         || err "editor was built without the FortressGD defines ($FGD_DEFINES)"
     grep -aqF "FORTRESSGD_NAMELESS" "$BIN" \
         || err "editor was built without the nameless save path ($FGD_DEFINES)"
+    grep -aqF "FORTRESSGD_STRINGS" "$BIN" \
+        || err "editor was built without the string save path ($FGD_DEFINES)"
 else
     # The FortressGD defines must reach the compiler. FORTRESSGD_SIGN_PACKS is in every
     # template, and only its code calls the Ed25519 verifier, so the verifier's curve
