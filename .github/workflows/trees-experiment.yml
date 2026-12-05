@@ -1,0 +1,100 @@
+name: macOS build tree experiment (#93, temporary)
+
+# Measures what publishing macOS build trees needs (#93): archive size and time,
+# and whether a tree unpacked at the same path, at another path, or with new
+# mtimes relinks without recompiling. Removed before the PR is merged.
+on:
+  push:
+    branches: ["claude/macos-trees-*"]
+    paths: [".github/workflows/trees-experiment.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: macos-26
+    timeout-minutes: 120
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[macos]"
+      - name: Project
+        run: |
+          set -euo pipefail
+          cp -r testdata/sample_project "$PROJ"
+          cd "$PROJ"
+          fortressgd init
+          sed -i.bak 's/^godot = .*/godot = "4.7.2"/' .fortressgd.toml && rm .fortressgd.toml.bak
+          fortressgd secret generate
+          { sw_vers; xcodebuild -version; ls -d /Applications/Xcode*.app; tar --version; zstd --version || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Cold build
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          s=$(date +%s)
+          fortressgd templates build --godot 4.7.2 --platform macos 2>&1 | tee "$RUNNER_TEMP/cold.log" | grep -v '^\[' || true
+          echo "cold build: $(( $(date +%s) - s )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh ~/.cache/fortressgd/build-trees/* | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh ~/.cache/fortressgd/build-trees/*/.git | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Archive
+        run: |
+          set -euo pipefail
+          cd ~/.cache/fortressgd/build-trees
+          mkdir -p "$RUNNER_TEMP/arc"
+          for t in godot*-macos-*; do
+            [ -d "$t" ] || continue
+            s=$(date +%s); tar -cf - "$t" | gzip -6 > "$RUNNER_TEMP/arc/$t.tar.gz"; g=$(( $(date +%s) - s ))
+            s=$(date +%s); tar -cf - "$t" | zstd -q -T0 -10 -o "$RUNNER_TEMP/arc/$t.tar.zst"; z=$(( $(date +%s) - s ))
+            s=$(date +%s); tar -cf - "$t" | zstd -q -T0 -19 -o "$RUNNER_TEMP/arc/$t.19.tar.zst"; z19=$(( $(date +%s) - s ))
+            echo "$t: gzip -6 ${g}s, zstd -10 ${z}s, zstd -19 ${z19}s" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+          ls -l "$RUNNER_TEMP/arc" | tee -a "$GITHUB_STEP_SUMMARY"
+          s=$(date +%s); for a in "$RUNNER_TEMP"/arc/*[0-9a-f].tar.zst; do zstd -q -d -c "$a" > /dev/null; done
+          echo "zstd -10 decompress both: $(( $(date +%s) - s )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Same path, unpacked
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          trees=~/.cache/fortressgd/build-trees
+          rm -rf "$trees"/godot*-macos-*[0-9a-f]
+          s=$(date +%s); for a in "$RUNNER_TEMP"/arc/*[0-9a-f].tar.zst; do zstd -q -d -c "$a" | tar -C "$trees" -xf -; done
+          echo "unpack both: $(( $(date +%s) - s )) s" | tee -a "$GITHUB_STEP_SUMMARY"
+          fortressgd secret generate --force >/dev/null
+          s=$(date +%s)
+          fortressgd templates build --godot 4.7.2 --platform macos > "$RUNNER_TEMP/same.log" 2>&1 || { tail -50 "$RUNNER_TEMP/same.log"; exit 1; }
+          echo "relink, same path: $(( $(date +%s) - s )) s, compiled $(grep -c 'Compiling' "$RUNNER_TEMP/same.log" || true) files" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Other path
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          other="$RUNNER_TEMP/other-cache"
+          mkdir -p "$other/build-trees"
+          for a in "$RUNNER_TEMP"/arc/*[0-9a-f].tar.zst; do zstd -q -d -c "$a" | tar -C "$other/build-trees" -xf -; done
+          sed -i.bak "s|^cache_dir = .*|cache_dir = \"$other\"|" .fortressgd.toml && rm .fortressgd.toml.bak
+          grep cache_dir .fortressgd.toml
+          fortressgd secret generate --force >/dev/null
+          s=$(date +%s)
+          fortressgd templates build --godot 4.7.2 --platform macos > "$RUNNER_TEMP/other.log" 2>&1 || { tail -50 "$RUNNER_TEMP/other.log"; exit 1; }
+          echo "relink, other path: $(( $(date +%s) - s )) s, compiled $(grep -c 'Compiling' "$RUNNER_TEMP/other.log" || true) files" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep 'Compiling' "$RUNNER_TEMP/other.log" | head -20 | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - name: New mtimes
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          other="$RUNNER_TEMP/other-cache"
+          find "$other/build-trees" -exec touch -h {} +
+          fortressgd secret generate --force >/dev/null
+          s=$(date +%s)
+          fortressgd templates build --godot 4.7.2 --platform macos > "$RUNNER_TEMP/touched.log" 2>&1 || { tail -50 "$RUNNER_TEMP/touched.log"; exit 1; }
+          echo "relink, all mtimes new: $(( $(date +%s) - s )) s, compiled $(grep -c 'Compiling' "$RUNNER_TEMP/touched.log" || true) files" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Relink log sample
+        if: always()
+        run: |
+          for f in cold same other touched; do echo "== $f"; grep -E 'Compiling|Linking|fortressgd:' "$RUNNER_TEMP/$f.log" 2>/dev/null | head -15; done
