@@ -1035,7 +1035,8 @@ jobs:
           echo "Ad-hoc .dmg: checked, and the game runs from the mounted image (arm64 and x86_64)" | tee -a "$GITHUB_STEP_SUMMARY"
 
           fortressgd package --preset macOS --out build/Game.pkg
-          pkgutil --payload-files build/Game.pkg | grep -q 'Contents/Resources/.*\.pck$'
+          payload="$(pkgutil --payload-files build/Game.pkg)"
+          grep -q 'Contents/Resources/.*\.pck$' <<<"$payload"
           echo "Unsigned .pkg: checked" | tee -a "$GITHUB_STEP_SUMMARY"
 
           # A real identity: hardened runtime, the preset's entitlements, a signed image.
@@ -1046,7 +1047,8 @@ jobs:
           mnt="$RUNNER_TEMP/mnt-check"; mkdir -p "$mnt"
           hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" build/Game-signed.dmg >/dev/null
           app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n 1)"
-          codesign -dv "$app" 2>&1 | grep -q "runtime" || { echo "error: no hardened runtime" >&2; exit 1; }
+          shown="$(codesign -dv "$app" 2>&1)"
+          grep -q "runtime" <<<"$shown" || { echo "error: no hardened runtime" >&2; exit 1; }
           hdiutil detach "$mnt" >/dev/null
           run_image build/Game-signed.dmg
           echo "Identity-signed .dmg (hardened runtime): checked, and the game runs from it" | tee -a "$GITHUB_STEP_SUMMARY"

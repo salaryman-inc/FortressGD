@@ -114,6 +114,14 @@ if name == "pkgutil":
     untar(args[1], args[2])
     sys.exit(0)
 
+if name == "security":
+    # find-identity: the names in FAKE_IDENTITIES, one per line.
+    names = [n for n in os.environ.get("FAKE_IDENTITIES", "").splitlines() if n]
+    for i, n in enumerate(names, 1):
+        print('  {{0}}) {{1}} "{{2}}"'.format(i, "%040X" % i, n))
+    print("     {{0}} valid identities found".format(len(names)))
+    sys.exit(0)
+
 if name == "xcrun":
     tool = args[0]
     if tool == "productbuild":
@@ -131,7 +139,7 @@ sys.exit(2)
 def _write_fake_tools(bindir: Path) -> None:
     bindir.mkdir(parents=True, exist_ok=True)
     script = FAKE_TOOL.format(python=sys.executable)
-    for tool in ("codesign", "hdiutil", "pkgutil", "xcrun"):
+    for tool in ("codesign", "hdiutil", "pkgutil", "security", "xcrun"):
         path = bindir / tool
         path.write_text(script, encoding="utf-8")
         path.chmod(0o755)
@@ -264,19 +272,57 @@ class PackageTests(MacProjectMixin, unittest.TestCase):
         marker = json.loads((app / "Contents/_CodeSignature/fake.json").read_text(encoding="utf-8"))
         self.assertEqual(marker["entitlements"], ents.read_text(encoding="utf-8"))
 
-    def test_keeps_a_valid_developer_id_signature(self) -> None:
+    def _presigned(self, authority: str = "Developer ID Application: Godot (T1)") -> Path:
         root = self._exported(path="Game.app")
         app = root / "build" / "Game.app"
         pack = (app / "Contents/Resources/Game.pck").read_bytes()
         marker = app / "Contents/_CodeSignature/fake.json"
         marker.parent.mkdir(parents=True)
-        marker.write_text(json.dumps({"identity": "Developer ID Application: Godot (T1)", "entitlements": "",
-                                      "pack": _sha(pack)}), encoding="utf-8")
-        result = self._package(root)
+        marker.write_text(json.dumps({"identity": authority, "entitlements": "", "pack": _sha(pack)}),
+                          encoding="utf-8")
+        return root
+
+    def test_keeps_a_valid_developer_id_signature(self) -> None:
+        root = self._presigned()
+        result = self._package(root, env_extra={"FAKE_IDENTITIES": "Developer ID Application: Godot (T1)"})
         self.assertEqual(result.signing, "kept")
         self.assertEqual(self._signed_app_calls(), [])
         dmg_signs = [c for c in self._calls("codesign") if c[-1].endswith(".dmg")]
         self.assertIn("Developer ID Application: Godot (T1)", dmg_signs[0])
+        self.assertTrue(any("kept the app's signature" in w for w in result.warnings))
+
+    def test_a_kept_signature_from_elsewhere_leaves_the_image_unsigned(self) -> None:
+        root = self._presigned()
+        result = self._package(root)
+        self.assertEqual(result.signing, "kept")
+        self.assertEqual([c for c in self._calls("codesign") if c[-1].endswith(".dmg")], [])
+        self.assertTrue(any("the .dmg is not signed" in w for w in result.warnings))
+
+    def test_a_kept_signature_refuses_entitlements(self) -> None:
+        root = self._presigned()
+        ents = root / "my.entitlements"
+        ents.write_text("<plist/>", encoding="utf-8")
+        with self.assertRaisesRegex(UserError, "--entitlements needs the app signed again"):
+            self._package(root, entitlements=str(ents))
+
+    def test_a_kept_non_developer_id_signature_is_not_notarized(self) -> None:
+        root = self._presigned("Apple Development: Someone (T2)")
+        with self.assertRaisesRegex(UserError, "cannot be notarized"):
+            self._package(root, notarize_it=True, keychain_profile="p")
+        self.assertFalse((root / "build" / "Game.dmg").exists())
+
+    def test_app_store_preset_embeds_its_provisioning_profile(self) -> None:
+        root = self._exported(extra_options='export/distribution_type=2\n'
+                                            'codesign/provisioning_profile="certs/game.provisionprofile"\n'
+                                            'codesign/apple_team_id="TEAM"\n')
+        (root / "certs").mkdir()
+        (root / "certs" / "game.provisionprofile").write_bytes(b"profile")
+        self._package(root, identity="3rd Party Mac Developer Application: Example (TEAM)")
+        app = self._image_app(root / "build" / "Game.dmg", self.tmp / "image")
+        self.assertEqual((app / "Contents/embedded.provisionprofile").read_bytes(), b"profile")
+        (root / "certs" / "game.provisionprofile").unlink()
+        with self.assertRaisesRegex(UserError, "cannot read the provisioning profile"):
+            self._package(root, identity="3rd Party Mac Developer Application: Example (TEAM)")
 
     def test_sign_packs_app_is_signed_again_and_still_verifies(self) -> None:
         root = self._exported(sign_packs=True)
@@ -489,6 +535,11 @@ class PackageHelperTests(unittest.TestCase):
             [("G.app/Contents/Resources/G.pck", b"p", 0o100644), ("G.app/../evil", b"x", 0o100644)],
             [("G.app/Contents/Resources/G.pck", b"p", 0o100644), ("G.app/Contents/x", b"../../../etc", 0o120777)],
             [("G.app/Contents/Resources/G.pck", b"p", 0o100644), ("G.app/Contents/y", b"/etc/passwd", 0o120777)],
+            # Each link stays in the app when made; together they leave it.
+            [("G.app/a", b"x/y/../..", 0o120777), ("G.app/x", b".", 0o120777), ("G.app/y", b".", 0o120777),
+             ("G.app/a/evil", b"x", 0o100644)],
+            [("G.app/x", b".", 0o120777), ("G.app/a", b"x/x/x/../../..", 0o120777)],
+            [("G.app/l", b"Contents", 0o120777), ("G.app/l", b"Contents", 0o120777)],
         ]
         for entries in cases:
             with tempfile.TemporaryDirectory() as tmp:

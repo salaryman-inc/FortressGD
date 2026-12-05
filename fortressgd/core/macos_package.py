@@ -29,6 +29,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import zipfile
 from contextlib import contextmanager
@@ -47,6 +48,7 @@ ENV_NOTARY_API_KEY = "GODOT_MACOS_NOTARIZATION_API_KEY"
 ENV_NOTARY_API_KEY_ID = "GODOT_MACOS_NOTARIZATION_API_KEY_ID"
 ENV_NOTARY_APPLE_ID = "GODOT_MACOS_NOTARIZATION_APPLE_ID_NAME"
 ENV_PROVISIONING_PROFILE = "GODOT_MACOS_CODESIGN_PROVISIONING_PROFILE"
+DEVELOPER_ID_APP = "Developer ID Application:"
 
 # Never handed to Apple's tools.
 _DROPPED_ENV = ("FORTRESSGD_SECRET", "GODOT_SCRIPT_ENCRYPTION_KEY", "SCRIPT_AES256_ENCRYPTION_KEY",
@@ -172,6 +174,8 @@ def entitlements_for_preset(options: dict[str, str], *, ad_hoc: bool, has_librar
         for option, key in _SANDBOX_BOOL_ENTITLEMENTS:
             if _bool(options, "codesign/entitlements/app_sandbox/" + option):
                 keys.append((key, None))
+        # Godot 4.7.2 writes com.apple.security.files.<kind>.*, also for pictures,
+        # music and movies (Apple documents com.apple.security.assets.* for those).
         for kind in _SANDBOX_FILE_ENTITLEMENTS:
             level = _int(options, "codesign/entitlements/app_sandbox/files_" + kind)
             name = kind.replace("_", "-")
@@ -262,6 +266,19 @@ def _signature(path: Path, env: dict[str, str]) -> tuple[bool, str]:
     return verify.returncode == 0, authority
 
 
+def _has_identity(name: str, env: dict[str, str]) -> bool:
+    """Whether exactly one valid code signing identity of that name is in the keychains."""
+    try:
+        proc = subprocess.run(["security", "find-identity", "-v", "-p", "codesigning"], capture_output=True,
+                              text=True, env=env)
+    except OSError:
+        return False
+    if proc.returncode != 0:
+        return False
+    names = re.findall(r'^\s*\d+\)\s+[0-9A-F]{40}\s+"(.*)"', proc.stdout, re.M)
+    return names.count(name) == 1
+
+
 # --- the app ---------------------------------------------------------------------
 
 
@@ -285,30 +302,52 @@ def extract_app(zip_path: Path, dest_dir: Path) -> Path:
             raise UserError("{0} does not hold one app bundle".format(zip_path.name), NEXT_EXPORT)
         app_dir = found[0].group(1)
         root = (dest_dir / app_dir).resolve()
+
+        def inside(path: Path) -> bool:
+            real = Path(os.path.realpath(path))
+            return real == root or root in real.parents
+
+        def refuse(info: zipfile.ZipInfo, why: str) -> UserError:
+            return UserError("{0} in {1}: {2}".format(why, zip_path.name, info.filename), NEXT_EXPORT)
+
+        # Directories and files first, symlinks last: no link exists yet while
+        # anything is written, so no chain of links can redirect a write.
+        links: list[tuple[zipfile.ZipInfo, Path, str]] = []
+        seen: set[PurePosixPath] = set()
         for info in zf.infolist():
             rel = _safe_member(info.filename, app_dir)
             if rel is None:
                 continue
+            if rel in seen:
+                raise refuse(info, "a duplicate entry")
+            seen.add(rel)
             target = dest_dir.joinpath(*rel.parts)
             mode = info.external_attr >> 16
             if info.is_dir() or info.filename.endswith("/"):
                 target.mkdir(parents=True, exist_ok=True)
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
             if stat.S_ISLNK(mode):
                 link = zf.read(info).decode("utf-8")
-                resolved = (target.parent / link).resolve()
-                if os.path.isabs(link) or not (resolved == root or root in resolved.parents):
-                    raise UserError(
-                        "symlink leaving the app in {0}: {1} -> {2}".format(zip_path.name, info.filename, link),
-                        NEXT_EXPORT,
-                    )
-                os.symlink(link, target)
+                if os.path.isabs(link):
+                    raise refuse(info, "a symlink leaving the app")
+                links.append((info, target, link))
                 continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not inside(target.parent) or target.exists():
+                raise refuse(info, "an unexpected entry")
             with zf.open(info) as src, open(target, "wb") as out:
                 shutil.copyfileobj(src, out, 1 << 20)
             perm = stat.S_IMODE(mode)
             os.chmod(target, perm if perm else 0o644)
+        for info, target, link in links:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not inside(target.parent) or os.path.lexists(target):
+                raise refuse(info, "an unexpected entry")
+            os.symlink(link, target)
+        # Now that every link exists, each must still resolve inside the app.
+        for info, target, link in links:
+            if not inside(target):
+                raise refuse(info, "a symlink leaving the app")
     return dest_dir / app_dir
 
 
@@ -409,10 +448,15 @@ def make_pkg(app: Path, out: Path, installer_identity: str, env: dict[str, str])
 def opened_container(path: Path, work: Path, env: dict[str, str]) -> Iterator[Path]:
     """The app inside a .dmg (mounted read-only) or a .pkg (expanded)."""
     if path.suffix == ".dmg":
-        mount = work / "mount"
-        mount.mkdir()
-        _run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", str(mount), str(path)],
-             env, "hdiutil attach")
+        # Outside `work`: if the image cannot be detached, removing `work` must not
+        # walk into the mounted volume and hide the error that got us here.
+        mount = Path(tempfile.mkdtemp(prefix="fortressgd-mount-"))
+        try:
+            _run(["hdiutil", "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", str(mount),
+                  str(path)], env, "hdiutil attach")
+        except BaseException:
+            shutil.rmtree(mount, ignore_errors=True)
+            raise
         try:
             apps = sorted(p for p in mount.iterdir() if p.suffix == ".app" and p.is_dir())
             if len(apps) != 1:
@@ -421,7 +465,13 @@ def opened_container(path: Path, work: Path, env: dict[str, str]) -> Iterator[Pa
         finally:
             detach = subprocess.run(["hdiutil", "detach", str(mount)], capture_output=True, text=True, env=env)
             if detach.returncode != 0:
-                subprocess.run(["hdiutil", "detach", "-force", str(mount)], capture_output=True, text=True, env=env)
+                detach = subprocess.run(["hdiutil", "detach", "-force", str(mount)], capture_output=True, text=True,
+                                        env=env)
+            if detach.returncode == 0:
+                shutil.rmtree(mount, ignore_errors=True)
+            else:
+                sys.stderr.write("fortressgd: warning: could not detach {0} from {1}; run `hdiutil detach -force "
+                                 "{1}`\n".format(path.name, mount))
     else:
         expanded = work / "expanded"
         _run(["pkgutil", "--expand-full", str(path), str(expanded)], env, "pkgutil --expand-full")
@@ -467,6 +517,7 @@ def notary_credentials(options: dict[str, str], environ: dict[str, str], keychai
 def notarize(path: Path, credentials: list[str], team_id: str, env: dict[str, str]) -> str:
     args = ["xcrun", "notarytool", "submit", str(path), "--wait", "--no-progress", "--output-format", "json"]
     args += credentials
+    # As Godot 4.7.2 does, with an API key too.
     if team_id and "--keychain-profile" not in credentials:
         args += ["--team-id", team_id]
     out = _run(args, env, "notarytool submit")
@@ -602,8 +653,16 @@ def package_preset(
         plan = SignPlan(identity=requested or "-", entitlements=None,
                         custom_options=_string_array(options.get("codesign/custom_options", "")))
         if identity is None and valid and authority not in ("", "adhoc"):
+            if entitlements:
+                raise UserError("--entitlements needs the app signed again: pass --identity too (the app "
+                                "keeps its signature by {0} otherwise)".format(authority), NEXT_HELP)
+            if notarize_it and not authority.startswith(DEVELOPER_ID_APP):
+                raise UserError("the app is signed by {0}, which cannot be notarized: pass --identity "
+                                "\"{1} ...\"".format(authority, DEVELOPER_ID_APP), NEXT_HELP)
             plan.keep_existing = True
             plan.authority = authority
+            warnings.append("kept the app's signature by {0}; the preset's entitlements and provisioning profile "
+                            "are not applied (pass --identity to sign it again)".format(authority))
         else:
             if entitlements:
                 ent = Path(entitlements)
@@ -625,7 +684,14 @@ def package_preset(
             if _int(options, "export/distribution_type") == 2:
                 profile = _preset_or_env(options, "codesign/provisioning_profile", ENV_PROVISIONING_PROFILE, env_in)
                 if profile:
-                    shutil.copyfile(profile, app / "Contents" / "embedded.provisionprofile")
+                    src = Path(profile).expanduser()
+                    if not src.is_absolute():
+                        src = root / src
+                    try:
+                        shutil.copyfile(src, app / "Contents" / "embedded.provisionprofile")
+                    except OSError as exc:
+                        raise UserError("cannot read the provisioning profile {0}: {1}".format(src, exc),
+                                        NEXT_HELP) from exc
             sign_app(app, plan, work, env)
             plan.authority = "adhoc" if plan.ad_hoc else plan.identity
             if plan.ad_hoc:
@@ -655,10 +721,15 @@ def package_preset(
             if suffix == ".dmg":
                 make_dmg(app, built, app.stem, env)
                 if authority not in ("", "adhoc"):
-                    # As Godot: a signed app's image is signed with the same identity.
+                    # As Godot: a signed app's image is signed with the same identity,
+                    # when this Mac has it (a kept signature may come from elsewhere).
                     dmg_identity = plan.authority if plan.keep_existing else plan.identity
-                    _run(["codesign", "--force", "--timestamp", "--sign", dmg_identity, str(built)],
-                         env, "codesign {0}".format(built.name))
+                    if not plan.keep_existing or _has_identity(dmg_identity, env):
+                        _run(["codesign", "--force", "--timestamp", "--sign", dmg_identity, str(built)],
+                             env, "codesign {0}".format(built.name))
+                    else:
+                        warnings.append("the .dmg is not signed: no identity {0} in this Mac's keychains "
+                                        "(pass --identity to sign the app and the image)".format(dmg_identity))
             else:
                 make_pkg(app, built, installer, env)
                 if not installer:

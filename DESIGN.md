@@ -893,10 +893,10 @@ The `build-templates` Action caches the trees in the repository's Actions cache,
 
 1. **Verify.** It verifies the app against `.fortressgd.toml` (`verify_with_config`, with the source map export wrote) and refuses one that fails.
 2. **Signing.**
-   - **Kept or signed again.** An app with a valid non-ad-hoc signature keeps it unless `--identity` is given. Otherwise the copy is signed inside out (frameworks and libraries in `Contents/Frameworks` and `Contents/PlugIns`, then the bundle).
+   - **Kept or signed again.** An app with a valid non-ad-hoc signature keeps it unless `--identity` is given, with a warning that the preset's entitlements and provisioning profile are not applied. `--entitlements` without `--identity` is refused for such an app, as is `--notarize` when its signature is not a `Developer ID Application` one. Otherwise the copy is signed inside out (frameworks and libraries in `Contents/Frameworks` and `Contents/PlugIns`, then the bundle).
    - **Identity.** `--identity` or the preset's `codesign/identity`; with neither, ad hoc. Ad-hoc signing has no hardened runtime or timestamp, as in Godot.
-   - **Entitlements.** `--entitlements`, else the preset's `codesign/entitlements/custom_file`, else the plist Godot 4.7 maps from the preset's entitlement options (`entitlements_for_preset`, including the App Store team entitlements and the ad-hoc library-validation rule).
-   - **Preset values.** The preset's `codesign/custom_options` are passed on. An App Store preset's provisioning profile is embedded. Sandbox helper executables are refused for now.
+   - **Entitlements.** `--entitlements`, else the preset's `codesign/entitlements/custom_file`, else the plist Godot 4.7 maps from the preset's entitlement options (`entitlements_for_preset`, including the App Store team entitlements and the ad-hoc library-validation rule). The sandbox file options map to `com.apple.security.files.<kind>.*` keys, as Godot 4.7.2 writes them, also for pictures, music and movies, for which Apple documents `com.apple.security.assets.*`; set those in `--entitlements` if the sandboxed app needs them.
+   - **Preset values.** The preset's `codesign/custom_options` are passed on. An App Store preset's provisioning profile is embedded; a relative path is read from the project root. Sandbox helper executables are refused for now.
    - **Reading the preset.** The preset's options are read by a parser that keeps multi-line strings, as Godot writes `codesign/entitlements/additional`.
 3. **The container.**
    - `.dmg`: `hdiutil create -fs HFS+ -volname <app> -srcfolder <folder holding the app>`, as Godot, signed with the app's identity unless ad hoc.

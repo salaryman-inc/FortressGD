@@ -367,9 +367,9 @@ fortressgd package --preset macOS --out build/Game.dmg \
 - **Signing.** It signs the copy inside out, with hardened runtime, using `--identity` or the preset's `codesign/identity`.
   - **Entitlements** are the ones Godot maps from the preset's Code Signing → Entitlements options, or the preset's custom file, or `--entitlements FILE`.
   - **No identity:** the app is signed ad hoc, which is fine for testing but is blocked by Gatekeeper once downloaded, and cannot be notarized.
-  - **Already signed:** an app that already carries a valid Developer ID signature (Godot signed it with rcodesign, without `sign_packs`) keeps it unless you pass `--identity`.
+  - **Already signed:** an app that already carries a valid signature (Godot signed it with rcodesign, without `sign_packs`) keeps it unless you pass `--identity`. Only a `Developer ID Application` signature can be notarized, and `--entitlements` needs `--identity`, since it changes the signature.
 - **The container.**
-  - `.dmg`: made with `hdiutil`, as Godot makes it (HFS+, the app at the top), and signed with the same identity.
+  - `.dmg`: made with `hdiutil`, as Godot makes it (HFS+, the app at the top), and signed with the same identity (for a kept signature, only when this Mac's keychains hold that identity; otherwise it warns and leaves the image unsigned).
   - `.pkg`: made with `productbuild` to install into `/Applications`, and signed with `--installer-identity` or the preset's `codesign/installer_identity`.
 - **Notarization.** `--notarize` submits the result with `notarytool`, waits, and staples the ticket. It needs a keychain profile (`xcrun notarytool store-credentials fortressgd-notary`, once per Mac) or an App Store Connect API key from the preset's notarization options (or `GODOT_MACOS_NOTARIZATION_API_UUID`, `_API_KEY` and `_API_KEY_ID`). An Apple ID and password are refused, because the password would go on a command line; store them in a keychain profile instead.
 - **The check.** Last, `package` mounts the image read-only (or expands the installer). It fails unless the pack inside is byte for byte the verified one, the app in it verifies again, and its code signature is valid. The output is written only when all of that passes.
