@@ -744,10 +744,14 @@ jobs:
           set -euo pipefail
           cache="$HOME/.cache/fortressgd/templates"
           name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
+          echo "FIRST_NAME=$name" >> "$GITHUB_ENV"
           mv "$cache/$name" "$RUNNER_TEMP/first.zip"
+          # Kept for the upload below when a later relink gives other bytes.
+          mkdir -p "$RUNNER_TEMP/zipdiff" && cp "$RUNNER_TEMP/first.zip" "$RUNNER_TEMP/zipdiff/"
           start=$(date +%s)
           fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
           secs=$(( $(date +%s) - start ))
+          cp "$cache/$name" "$RUNNER_TEMP/zipdiff/again.zip"
           cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
           echo "Godot ${{ matrix.godot }} macOS: a warm relink of the same project took ${secs}s and gave the same template" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -788,6 +792,19 @@ jobs:
           python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" --secret-file "$RUNNER_TEMP/second.secret" \
             "$HOME/.cache/fortressgd/build-trees"
 
+      # The trees are shared by every project on the machine: another project's
+      # relink in between must not change this project's template.
+      - name: Relink the first project after the second; the template must not change
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          cache="$HOME/.cache/fortressgd/templates"
+          rm "$cache/$FIRST_NAME"
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
+          cp "$cache/$FIRST_NAME" "$RUNNER_TEMP/zipdiff/after-second.zip"
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$FIRST_NAME"
+          echo "Godot ${{ matrix.godot }} macOS: after the second project's relink, the first project's template is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
+
       # Published build trees (#93): pack the trees as a release does, then, in an
       # empty cache, fetch them the way the build-templates Action does and relink.
       # The relink compiles only the project's generated file and gives the same
@@ -819,9 +836,18 @@ jobs:
           compiled="$(grep -c 'Compiling' "$RUNNER_TEMP/imported.log" || true)"
           [ "$compiled" -le 2 ] || { echo "the relink in imported trees compiled $compiled files"; exit 1; }
           cache="$HOME/.cache/fortressgd/templates"
-          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
-          cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
+          cp "$cache/$FIRST_NAME" "$RUNNER_TEMP/zipdiff/imported.zip"
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$FIRST_NAME"
           echo "Godot ${{ matrix.godot }} macOS: packing the trees took ${packed}s, importing them ${imported}s, and a relink in them ${relinked}s; the template is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Templates of one project that should be identical but are not, to find
+      # what differs.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-template-diff-${{ matrix.godot }}
+          path: ${{ runner.temp }}/zipdiff/
+          if-no-files-found: ignore
+          retention-days: 3
 
   # The macOS preset exported on Linux by the shared editor: Godot's macOS
   # exporter puts the dialect pack in the app, FortressGD checks and verifies it.
