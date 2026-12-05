@@ -22,7 +22,6 @@ import re
 import shutil
 import sys
 import tarfile
-import tempfile
 from pathlib import Path, PurePosixPath
 from typing import Any, Sequence
 
@@ -67,7 +66,20 @@ def archive_tree(tree: Path, out_dir: Path) -> Path:
             for name in sorted(dirnames) + sorted(filenames):
                 path = base / name
                 arcname = (Path(tree.name) / path.relative_to(tree)).as_posix()
-                tf.add(path, arcname=arcname, recursive=False, filter=_tar_filter)
+                info = _tar_filter(tf.gettarinfo(str(path), arcname))
+                if info.islnk():
+                    # A second name for a file already packed: import accepts only
+                    # files, directories and symlinks, so store a copy.
+                    info.type = tarfile.REGTYPE
+                    info.linkname = ""
+                    info.size = path.stat().st_size
+                if info.isfile():
+                    with open(path, "rb") as fh:
+                        tf.addfile(info, fh)
+                elif info.isdir() or info.issym():
+                    tf.addfile(info)
+                else:
+                    raise ToolError("{0}: not a file, directory or symlink".format(path), NEXT_TEMPLATES)
     os.replace(tmp, out)
     return out
 
@@ -137,25 +149,37 @@ def local_tree_names(tag: str, environ: dict[str, str] | None = None, patches_di
     }
 
 
-def _check_member(member: tarfile.TarInfo, top: str) -> None:
-    rel = PurePosixPath(member.name)
-    if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != top:
-        raise ToolError("unsafe path in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
-    if not (member.isfile() or member.isdir() or member.issym()):
-        raise ToolError("unexpected entry type in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
-    if member.issym():
+def _check_members(members: Sequence[tarfile.TarInfo], top: str) -> None:
+    """Refuse anything but files, directories and symlinks under `top`, any entry
+    below a symlink, and any symlink whose target, read as text, leaves `top` or
+    passes through another symlink: so no chain of links can point outside."""
+    links = {PurePosixPath(m.name) for m in members if m.issym()}
+    for member in members:
+        rel = PurePosixPath(member.name)
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != top:
+            raise ToolError("unsafe path in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
+        if not (member.isfile() or member.isdir() or member.issym()):
+            raise ToolError("unexpected entry type in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
+        if any(parent in links for parent in rel.parents):
+            raise ToolError("entry below a symlink in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
+        if not member.issym():
+            continue
         target = PurePosixPath(member.linkname)
-        resolved = PurePosixPath(*rel.parts[:-1]) / target
-        parts: list[str] = []
-        for part in resolved.parts:
+        if target.is_absolute():
+            raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
+        parts = list(rel.parts[:-1])
+        steps = [s for s in target.parts if s != "."]
+        for i, part in enumerate(steps):
             if part == "..":
-                if not parts:
+                if len(parts) <= 1:
                     raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
                 parts.pop()
-            elif part != ".":
-                parts.append(part)
-        if target.is_absolute() or not parts or parts[0] != top:
-            raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
+                continue
+            parts.append(part)
+            # Only the last step may name a link (checked on its own); a link
+            # passed through could point anywhere.
+            if i < len(steps) - 1 and PurePosixPath(*parts) in links:
+                raise ToolError("symlink through another symlink: {0}".format(member.name), NEXT_TEMPLATES)
 
 
 def import_tree(
@@ -177,9 +201,10 @@ def import_tree(
     from fortressgd.core.paths import patches_root
 
     archive = Path(archive)
-    got = sha256_file(archive)
-    if got != sha256.lower():
-        raise ToolError("{0} has SHA-256 {1}, not {2}".format(archive.name, got, sha256), NEXT_TEMPLATES)
+    if not hasattr(tarfile, "data_filter"):
+        raise UserError(
+            "importing a build tree needs a Python with tarfile extraction filters (3.12, or a 2023 or later "
+            "patch release of 3.9 to 3.11)", "templates build compiles this Mac's own tree instead")
     m = _TREE_NAME.match(archive.name[: -len(ARCHIVE_SUFFIX)] if archive.name.endswith(ARCHIVE_SUFFIX) else "")
     if not m:
         raise ToolError("not a build tree archive: {0}".format(archive.name), NEXT_TEMPLATES)
@@ -198,16 +223,25 @@ def import_tree(
     with _locked(tree.with_name(tree.name + ".lock")):
         if (tree / TREE_READY).is_file():
             return None
-        staging = Path(tempfile.mkdtemp(prefix=".import-", dir=str(tree.parent)))
+        # One staging directory per tree, under the tree's lock: an import that was
+        # killed leaves it behind, and the next import of that tree removes it.
+        staging = tree.with_name(".import-" + tree.name)
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir()
         try:
-            with tarfile.open(archive, "r:gz") as tf:
-                members = tf.getmembers()
-                for member in members:
-                    _check_member(member, name)
-                if sys.version_info >= (3, 12) or hasattr(tarfile, "data_filter"):
+            # Hash and unpack the same open file, so it cannot change in between.
+            with open(archive, "rb") as fh:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    digest.update(chunk)
+                if digest.hexdigest() != sha256.lower():
+                    raise ToolError("{0} has SHA-256 {1}, not {2}".format(archive.name, digest.hexdigest(), sha256),
+                                    NEXT_TEMPLATES)
+                fh.seek(0)
+                with tarfile.open(fileobj=fh, mode="r:gz") as tf:
+                    members = tf.getmembers()
+                    _check_members(members, name)
                     tf.extractall(staging, members=members, filter="data")
-                else:  # pragma: no cover - Pythons without extraction filters
-                    tf.extractall(staging, members=members)
             unpacked = staging / name
             ready = unpacked / TREE_READY
             try:

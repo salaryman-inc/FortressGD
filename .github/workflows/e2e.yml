@@ -30,6 +30,7 @@ on:
       - "fortressgd/core/macos.py"
       - "fortressgd/core/macos_bundle.py"
       - "fortressgd/core/macos_trees.py"
+      - "fortressgd/release.py"
       - "fortressgd/core/verify.py"
       - "fortressgd/plugin/**"
       - "fortressgd/cli/**"
@@ -803,8 +804,12 @@ jobs:
           imported=$(( $(date +%s) - start ))
           [ -z "$(python -m fortressgd.core.macos_trees wanted --lock "$dist/trees.lock.json" --godot "${{ matrix.godot }}")" ]
           start=$(date +%s)
-          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos 2>&1 | tee "$RUNNER_TEMP/imported.log"
           relinked=$(( $(date +%s) - start ))
+          # Only the generated file, once per arch: an imported tree whose mtimes or
+          # paths SCons distrusts would recompile Godot and still give the same zip.
+          compiled="$(grep -c 'Compiling' "$RUNNER_TEMP/imported.log" || true)"
+          [ "$compiled" -le 2 ] || { echo "the relink in imported trees compiled $compiled files"; exit 1; }
           cache="$HOME/.cache/fortressgd/templates"
           name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
           cmp "$RUNNER_TEMP/first.zip" "$cache/$name"

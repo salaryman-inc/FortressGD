@@ -247,11 +247,15 @@ runs:
           echo "::notice::no build tree in release $TAG is for this runner's toolchain, or all are here already"
           exit 0
         fi
+        # A tree that fails to download or import is compiled on this runner instead.
         while read -r asset sha256; do
-          gh release download "$TAG" --repo "$ACTION_REPO" --pattern "$asset" --dir "$dir" --clobber < /dev/null
-          "$FGD_PYTHON" -m fortressgd.core.macos_trees import "$dir/$asset" --sha256 "$sha256" < /dev/null
+          if gh release download "$TAG" --repo "$ACTION_REPO" --pattern "$asset" --dir "$dir" --clobber < /dev/null \
+            && "$FGD_PYTHON" -m fortressgd.core.macos_trees import "$dir/$asset" --sha256 "$sha256" < /dev/null; then
+            echo "Build tree $asset from release $TAG" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::could not use build tree $asset from release $TAG; it is compiled on this runner"
+          fi
           rm -f "$dir/$asset"
-          echo "Build tree $asset from release $TAG" >> "$GITHUB_STEP_SUMMARY"
         done < "$dir/wanted"
 
     - name: Build templates

@@ -21,6 +21,13 @@ NAME = "godot4.7.2-macos-arm64-" + INPUTS
 OTHER = "godot4.7.2-macos-arm64-ba9876543210"
 
 
+def _hardlink(name: str, target: str) -> tarfile.TarInfo:
+    info = tarfile.TarInfo(name)
+    info.type = tarfile.LNKTYPE
+    info.linkname = target
+    return info
+
+
 def _make_tree(base: Path, name: str = NAME, inputs: str = INPUTS) -> Path:
     tree = base / name
     (tree / "core").mkdir(parents=True)
@@ -69,6 +76,29 @@ class TreeArchiveTests(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in tree.parent.iterdir()), [NAME, NAME + ".lock"])
         # A second import finds it ready.
         self.assertIsNone(macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache))
+
+    def test_hardlinks_are_packed_as_files(self) -> None:
+        tree = _make_tree(self.tmp / "src")
+        os.link(tree / "core" / "object.o", tree / "core" / "same.o")
+        archive = self._archive(tree)
+        with tarfile.open(archive) as tf:
+            self.assertFalse([m.name for m in tf.getmembers() if m.islnk()])
+        imported = macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertEqual((imported / "core" / "same.o").read_bytes(), b"\xcf\xfa\xed\xfe object")
+
+    def test_a_killed_import_is_cleaned_up_by_the_next(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        left = build_trees_dir(self.cache) / (".import-" + NAME)
+        (left / "junk").mkdir(parents=True)
+        macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertFalse(left.exists())
+
+    def test_refuses_without_extraction_filters(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        with mock.patch.object(macos_trees.tarfile, "data_filter", create=True):
+            del macos_trees.tarfile.data_filter
+            with self.assertRaisesRegex(UserError, "extraction filters"):
+                macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
 
     def test_import_replaces_older_trees_of_the_tag_and_arch(self) -> None:
         old = _make_tree(build_trees_dir(self.cache), OTHER, "ba9876543210")
@@ -133,6 +163,10 @@ class TreeArchiveTests(unittest.TestCase):
             lambda tf: link(tf, NAME + "/l", "../../escape"),
             lambda tf: link(tf, NAME + "/l", "/etc/passwd"),
             lambda tf: link(tf, NAME + "/a/l", "../../" + NAME + "x/f"),
+            # Each link stays in the tree as text; together they leave it.
+            lambda tf: (link(tf, NAME + "/y", "."), link(tf, NAME + "/x", "y/y/y/../../../escape")),
+            lambda tf: (link(tf, NAME + "/d", "."), file(tf, NAME + "/d/f")),
+            lambda tf: (file(tf, NAME + "/f"), tf.addfile(_hardlink(NAME + "/h", NAME + "/f"))),
         ]
         for add in cases:
             archive = self._evil(add)
@@ -162,6 +196,36 @@ class TreeArchiveTests(unittest.TestCase):
                                            encoding="utf-8")
         with self.assertRaises(UserError):
             macos_trees.read_lock(self.tmp / "bad.json")
+
+
+class ReleaseTreesTests(unittest.TestCase):
+    def test_write_trees_lock_merges_the_listings(self) -> None:
+        from fortressgd import release
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            entries = [
+                {"godot": "4.7.2", "arch": arch, "name": "godot4.7.2-macos-{0}-{1}".format(arch, INPUTS),
+                 "inputs": INPUTS, "asset": "godot4.7.2-macos-{0}-{1}.tar.gz".format(arch, INPUTS),
+                 "sha256": "ab" * 32, "size": 1, "toolchain": {}}
+                for arch in ("x86_64", "arm64")
+            ]
+            (base / "4.7.2.trees.json").write_text(json.dumps(entries), encoding="utf-8")
+            out = base / macos_trees.LOCK_NAME
+            with mock.patch("sys.stdout", new_callable=io.StringIO):
+                self.assertEqual(release.main(["write-trees-lock", "--commit", "c" * 40, "--out", str(out),
+                                               str(base / "4.7.2.trees.json")]), 0)
+            self.assertEqual([e["arch"] for e in macos_trees.read_lock(out)], ["arm64", "x86_64"])
+
+    def test_release_builds_trees_for_every_macos_tag(self) -> None:
+        import re as _re
+
+        from fortressgd.core.macos import macos_tags
+
+        text = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        job = text[text.index("  macos-trees:"):text.index("  release:")]
+        (matrix,) = _re.findall(r'godot: \[([^\]]*)\]', job)
+        self.assertEqual(sorted(json.loads("[" + matrix + "]")), macos_tags())
 
 
 class XcodePinTests(unittest.TestCase):
