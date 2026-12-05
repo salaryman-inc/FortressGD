@@ -143,6 +143,24 @@ def write_lock(entries: list[dict[str, str]], *, commit: str, path: Path | None 
     return lock
 
 
+def build_macos_trees(godot: str, out_dir: Path) -> list[dict]:
+    """Compile both arches' build trees for a macOS tag on this Mac and pack them
+    for the release (#93). Returns their trees.lock.json entries."""
+    from fortressgd.core.macos import detect_toolchain, host_is_macos, prebuild_trees
+    from fortressgd.core.macos_trees import archive_tree, lock_entry
+    from fortressgd.core.templates import concrete_godot_tag
+
+    if not host_is_macos():
+        raise UserError("macOS build trees are compiled on a Mac", "run this on a macos-26 runner")
+    tag = concrete_godot_tag(godot)
+    toolchain = detect_toolchain().as_dict()
+    entries = []
+    for arch, tree in prebuild_trees(tag).items():
+        archive = archive_tree(tree, out_dir)
+        entries.append(lock_entry(tag, arch, tree, archive, toolchain))
+    return entries
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m fortressgd.release")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -157,6 +175,13 @@ def main(argv: list[str] | None = None) -> int:
     wl = sub.add_parser("write-lock")
     wl.add_argument("--commit", required=True)
     wl.add_argument("entries", nargs="+")
+    mt = sub.add_parser("macos-trees", help="compile and pack a macOS tag's build trees (on a Mac)")
+    mt.add_argument("--godot", required=True)
+    mt.add_argument("--out", required=True, help="directory for the archives and <godot>.trees.json")
+    wt = sub.add_parser("write-trees-lock")
+    wt.add_argument("--commit", required=True)
+    wt.add_argument("--out", required=True)
+    wt.add_argument("entries", nargs="+", help="<godot>.trees.json files from macos-trees")
     args = parser.parse_args(argv)
     try:
         if args.command == "check-version":
@@ -165,6 +190,17 @@ def main(argv: list[str] | None = None) -> int:
             entry = build_and_push(args.godot, args.platform, args.repository, revision=args.revision)
             Path(args.out).write_text(json.dumps(entry, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             print(entry["ref"])
+        elif args.command == "macos-trees":
+            out = Path(args.out)
+            entries = build_macos_trees(args.godot, out)
+            listing = out / "{0}.trees.json".format(entries[0]["godot"])
+            listing.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            print(listing)
+        elif args.command == "write-trees-lock":
+            from fortressgd.core.macos_trees import write_lock as write_trees_lock
+
+            entries = [e for p in args.entries for e in json.loads(Path(p).read_text(encoding="utf-8"))]
+            print(write_trees_lock(entries, args.commit, Path(args.out)))
         else:
             entries = [json.loads(Path(p).read_text(encoding="utf-8")) for p in args.entries]
             print(write_lock(entries, commit=args.commit))

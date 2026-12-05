@@ -1,0 +1,168 @@
+"""Published macOS build trees (#93): archive, lock, and checked import."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tarfile
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from fortressgd.core import macos_trees
+from fortressgd.core.errors import ToolError, UserError
+from fortressgd.core.macos import TREE_READY, build_trees_dir
+from fortressgd.core.paths import patches_root
+
+INPUTS = "0123456789ab"
+NAME = "godot4.7.2-macos-arm64-" + INPUTS
+OTHER = "godot4.7.2-macos-arm64-ba9876543210"
+
+
+def _make_tree(base: Path, name: str = NAME, inputs: str = INPUTS) -> Path:
+    tree = base / name
+    (tree / "core").mkdir(parents=True)
+    (tree / "core" / "fortressgd_gen.cpp").write_bytes(
+        (patches_root() / "common" / "fortressgd_gen_placeholder.cpp").read_bytes()
+    )
+    (tree / "core" / "object.o").write_bytes(b"\xcf\xfa\xed\xfe object")
+    (tree / "bin").mkdir()
+    exe = tree / "bin" / "tool.sh"
+    exe.write_text("#!/bin/sh\n", encoding="utf-8")
+    exe.chmod(0o755)
+    os.utime(tree / "core" / "object.o", (1_700_000_000, 1_700_000_000))
+    (tree / "thirdparty").mkdir()
+    (tree / "thirdparty" / "link").symlink_to("../core/object.o")
+    (tree / TREE_READY).parent.mkdir(parents=True, exist_ok=True)
+    (tree / TREE_READY).write_text(json.dumps({"inputs": inputs}) + "\n", encoding="utf-8")
+    return tree
+
+
+class TreeArchiveTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.cache = self.tmp / "cache"
+        names = mock.patch.object(macos_trees, "local_tree_names", return_value={"arm64": NAME, "x86_64": "x"})
+        names.start()
+        self.addCleanup(names.stop)
+
+    def _archive(self, tree: Path) -> Path:
+        return macos_trees.archive_tree(tree, self.tmp / "dist")
+
+    def test_round_trip_keeps_modes_mtimes_and_links(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        self.assertEqual(archive.name, NAME + ".tar.gz")
+        with tarfile.open(archive) as tf:
+            for m in tf.getmembers():
+                self.assertEqual((m.uid, m.gid, m.uname, m.gname), (0, 0, "", ""))
+        tree = macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertEqual(tree, build_trees_dir(self.cache) / NAME)
+        self.assertTrue((tree / TREE_READY).is_file())
+        self.assertTrue(os.access(tree / "bin" / "tool.sh", os.X_OK))
+        self.assertEqual(int((tree / "core" / "object.o").stat().st_mtime), 1_700_000_000)
+        self.assertEqual(os.readlink(tree / "thirdparty" / "link"), "../core/object.o")
+        # Nothing is left beside the tree but its lock.
+        self.assertEqual(sorted(p.name for p in tree.parent.iterdir()), [NAME, NAME + ".lock"])
+        # A second import finds it ready.
+        self.assertIsNone(macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache))
+
+    def test_import_replaces_older_trees_of_the_tag_and_arch(self) -> None:
+        old = _make_tree(build_trees_dir(self.cache), OTHER, "ba9876543210")
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertFalse(old.exists())
+
+    def test_refuses_a_wrong_hash(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        with self.assertRaisesRegex(ToolError, "SHA-256"):
+            macos_trees.import_tree(archive, "0" * 64, cache_dir=self.cache)
+        self.assertFalse((build_trees_dir(self.cache) / NAME).exists())
+
+    def test_refuses_another_toolchains_tree(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src", OTHER, "ba9876543210"))
+        with self.assertRaisesRegex(UserError, "another toolchain"):
+            macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+
+    def test_refuses_a_tree_that_is_not_ready_or_not_scrubbed(self) -> None:
+        tree = _make_tree(self.tmp / "a")
+        (tree / TREE_READY).write_text(json.dumps({"inputs": "ffffffffffff"}), encoding="utf-8")
+        archive = self._archive_unchecked(tree)
+        with self.assertRaisesRegex(ToolError, "not a ready build tree"):
+            macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        tree = _make_tree(self.tmp / "b")
+        (tree / "core" / "fortressgd_gen.cpp").write_text("const unsigned char k[16] = {1};\n", encoding="utf-8")
+        archive = self._archive(tree)
+        with self.assertRaisesRegex(ToolError, "placeholder"):
+            macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertFalse((build_trees_dir(self.cache) / NAME).exists())
+        self.assertEqual([p.name for p in build_trees_dir(self.cache).iterdir() if p.name.startswith(".import")], [])
+
+    def _archive_unchecked(self, tree: Path) -> Path:
+        out = self.tmp / "dist" / (tree.name + ".tar.gz")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(out, "w:gz") as tf:
+            tf.add(tree, arcname=tree.name)
+        return out
+
+    def _evil(self, add) -> Path:
+        out = self.tmp / (NAME + ".tar.gz")
+        with tarfile.open(out, "w:gz") as tf:
+            add(tf)
+        return out
+
+    def test_refuses_paths_and_links_that_leave_the_tree(self) -> None:
+        def file(tf, name):
+            info = tarfile.TarInfo(name)
+            info.size = 1
+            tf.addfile(info, io.BytesIO(b"x"))
+
+        def link(tf, name, target):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            tf.addfile(info)
+
+        cases = [
+            lambda tf: file(tf, NAME + "/../escape"),
+            lambda tf: file(tf, "/abs"),
+            lambda tf: file(tf, "other/file"),
+            lambda tf: link(tf, NAME + "/l", "../../escape"),
+            lambda tf: link(tf, NAME + "/l", "/etc/passwd"),
+            lambda tf: link(tf, NAME + "/a/l", "../../" + NAME + "x/f"),
+        ]
+        for add in cases:
+            archive = self._evil(add)
+            with self.assertRaises(ToolError):
+                macos_trees.import_tree(archive, macos_trees.sha256_file(archive), cache_dir=self.cache)
+        self.assertFalse((self.tmp / "escape").exists())
+
+    def test_lock_round_trip_and_wanted(self) -> None:
+        archive = self._archive(_make_tree(self.tmp / "src"))
+        entry = macos_trees.lock_entry("4.7.2", "arm64", self.tmp / "src" / NAME, archive, {"sdk": "26.5"})
+        lock = macos_trees.write_lock([entry], "a" * 40, self.tmp / macos_trees.LOCK_NAME)
+        (read,) = macos_trees.read_lock(lock)
+        self.assertEqual(read["sha256"], macos_trees.sha256_file(archive))
+        self.assertEqual(read["inputs"], INPUTS)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(macos_trees.main(["wanted", "--lock", str(lock), "--godot", "4.7.2",
+                                               "--cache-dir", str(self.cache)]), 0)
+        self.assertEqual(out.getvalue().split(), [archive.name, read["sha256"]])
+        macos_trees.import_tree(archive, read["sha256"], cache_dir=self.cache)
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            macos_trees.main(["wanted", "--lock", str(lock), "--godot", "4.7.2", "--cache-dir", str(self.cache)])
+        self.assertEqual(out.getvalue(), "", "a tree already present is not wanted")
+        with self.assertRaises(UserError):
+            macos_trees.write_lock([entry, entry], "a" * 40, self.tmp / "dup.json")
+        bad = dict(entry, asset="evil.tar.gz")
+        (self.tmp / "bad.json").write_text(json.dumps({"schema": 1, "commit": "a" * 40, "trees": [bad]}),
+                                           encoding="utf-8")
+        with self.assertRaises(UserError):
+            macos_trees.read_lock(self.tmp / "bad.json")
+
+
+if __name__ == "__main__":
+    unittest.main()
