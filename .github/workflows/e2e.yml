@@ -29,6 +29,7 @@ on:
       - "fortressgd/core/templates.py"
       - "fortressgd/core/macos.py"
       - "fortressgd/core/macos_bundle.py"
+      - "fortressgd/core/macos_package.py"
       - "fortressgd/core/verify.py"
       - "fortressgd/plugin/**"
       - "fortressgd/cli/**"
@@ -942,6 +943,124 @@ jobs:
             exit 1
           fi
           echo "The app refuses another project's dialect pack" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # fortressgd package (#92): the exported apps signed and wrapped in a .dmg and a
+  # .pkg on a Mac, checked, and run from the mounted image.
+  macos-package:
+    name: Package the macOS app (Godot ${{ matrix.godot }})
+    needs: macos-export
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.7.2"]
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e-project
+        with:
+          godot: ${{ matrix.godot }}
+          dialect: "true"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app-${{ matrix.godot }}
+          path: ${{ runner.temp }}/macos-app
+      # A throwaway self-signed code signing identity in a keychain of its own, so
+      # the identity path (hardened runtime, entitlements, a signed image) runs
+      # for real. Notarization needs an Apple account; tests cover it with fakes.
+      - name: Make a code signing identity
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout sign.key -out sign.crt \
+            -subj "/CN=FortressGD e2e signing" \
+            -addext "basicConstraints=critical,CA:false" \
+            -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=critical,codeSigning"
+          pw="$(openssl rand -hex 16)"
+          openssl pkcs12 -export -legacy -inkey sign.key -in sign.crt -out sign.p12 -passout "pass:$pw"
+          security create-keychain -p "$pw" e2e.keychain
+          security set-keychain-settings e2e.keychain
+          security unlock-keychain -p "$pw" e2e.keychain
+          security import sign.p12 -k e2e.keychain -P "$pw" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$pw" e2e.keychain >/dev/null
+          security list-keychains -d user -s e2e.keychain $(security list-keychains -d user | tr -d '"')
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain sign.crt
+          rm -f sign.key sign.p12
+          security find-identity -v -p codesigning e2e.keychain
+      - name: Package and check
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/macos
+          cp "$RUNNER_TEMP/macos-app/game.zip" build/macos/game.zip
+          run() {
+            python3 - "$@" <<'PY'
+          import subprocess, sys
+          try:
+              p = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=120)
+              out = p.stdout + p.stderr
+          except subprocess.TimeoutExpired as e:
+              out = (e.stdout or b"").decode() + (e.stderr or b"").decode() + "\n[timed out]"
+          print(out)
+          sys.exit(0 if "FortressGD sample project" in out else 1)
+          PY
+          }
+          # Runs the game from a mounted image, both slices.
+          run_image() {
+            local mnt="$RUNNER_TEMP/mnt-$(basename "$1")"
+            mkdir -p "$mnt"
+            hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$1" >/dev/null
+            local app exe
+            app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n 1)"
+            exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+            codesign --verify --deep --strict "$app"
+            codesign -dv "$app" 2>&1 | grep -E '^(Authority|Signature|Runtime|CodeDirectory)' || true
+            run "$exe" --headless --quit-after 30
+            run arch -x86_64 "$exe" --headless --quit-after 30
+            hdiutil detach "$mnt" >/dev/null
+          }
+
+          # Ad hoc: no identity given and none in the preset.
+          fortressgd package --preset macOS --out build/Game.dmg 2>&1 | tee "$RUNNER_TEMP/adhoc.log"
+          grep -q "signed ad hoc" "$RUNNER_TEMP/adhoc.log"
+          hdiutil verify build/Game.dmg
+          run_image build/Game.dmg
+          echo "Ad-hoc .dmg: checked, and the game runs from the mounted image (arm64 and x86_64)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          fortressgd package --preset macOS --out build/Game.pkg
+          pkgutil --payload-files build/Game.pkg | grep -q 'Contents/Resources/.*\.pck$'
+          echo "Unsigned .pkg: checked" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # A real identity: hardened runtime, the preset's entitlements, a signed image.
+          identity="FortressGD e2e signing"
+          fortressgd package --preset macOS --out build/Game-signed.dmg --identity "$identity" 2>&1 | tee "$RUNNER_TEMP/id.log"
+          grep -q "signed with $identity" "$RUNNER_TEMP/id.log"
+          codesign --verify build/Game-signed.dmg
+          mnt="$RUNNER_TEMP/mnt-check"; mkdir -p "$mnt"
+          hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" build/Game-signed.dmg >/dev/null
+          app="$(find "$mnt" -maxdepth 1 -name '*.app' | head -n 1)"
+          codesign -dv "$app" 2>&1 | grep -q "runtime" || { echo "error: no hardened runtime" >&2; exit 1; }
+          hdiutil detach "$mnt" >/dev/null
+          run_image build/Game-signed.dmg
+          echo "Identity-signed .dmg (hardened runtime): checked, and the game runs from it" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # sign_packs: Godot's code signing was off; package signs the app again.
+          sed -i.bak 's/^sign_packs = false/sign_packs = true/' .fortressgd.toml && rm -f .fortressgd.toml.bak
+          grep -q '^sign_packs = true' .fortressgd.toml
+          cp "$RUNNER_TEMP/macos-app/game-signed.zip" build/macos/game.zip
+          fortressgd package --preset macOS --out build/Game-sign-packs.dmg --identity "$identity"
+          run_image build/Game-sign-packs.dmg
+          echo "sign_packs .dmg: signed again, checked, and the game runs from it" | tee -a "$GITHUB_STEP_SUMMARY"
+          ls -l build
+      - name: Remove the signing identity
+        if: always()
+        run: |
+          security delete-keychain e2e.keychain 2>/dev/null || true
 
   keydot:
     name: KeyDot regression (Godot ${{ matrix.godot }})

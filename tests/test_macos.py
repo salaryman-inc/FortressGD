@@ -540,11 +540,12 @@ application/bundle_identifier="com.example.game"
 """
 
 
-class MacExportTests(unittest.TestCase):
-    """`fortressgd export` of a macOS preset with a stub Godot that writes an app."""
+class MacProjectMixin:
+    """A project with a macOS preset and a cached stub template, exported by a stub
+    Godot that writes an app (tests/godot_stub.py, FGD_STUB_MACOS)."""
 
     def _project(self, tmp: str, *, path: str = "game.zip", arch: str = "universal",
-                 dialect: bool = False, sign_packs: bool = False) -> Path:
+                 dialect: bool = False, sign_packs: bool = False, extra_options: str = "") -> Path:
         from fortressgd.core.secret import read_secret_file
         from fortressgd.core.templates import patchset_for_tag
         from tests.support import run_fortressgd, write_godot_stub
@@ -562,7 +563,8 @@ class MacExportTests(unittest.TestCase):
         text = text.replace("dialect = false", "dialect = {0}".format(str(dialect).lower()))
         text = text.replace("sign_packs = false", "sign_packs = {0}".format(str(sign_packs).lower()))
         toml.write_text(text, encoding="utf-8")
-        (root / "export_presets.cfg").write_text(MAC_PRESETS.format(path=path, arch=arch), encoding="utf-8")
+        (root / "export_presets.cfg").write_text(MAC_PRESETS.format(path=path, arch=arch) + extra_options,
+                                                     encoding="utf-8")
         self.assertEqual(run_fortressgd("secret", "generate", cwd=root).returncode, 0)
         secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
         cache = templates_cache_dir(root / "cache")
@@ -588,6 +590,10 @@ class MacExportTests(unittest.TestCase):
 
     def _godot_call(self, root: Path) -> dict:
         return json.loads((root / "godot-env.json").read_text(encoding="utf-8"))
+
+
+class MacExportTests(MacProjectMixin, unittest.TestCase):
+    """`fortressgd export` of a macOS preset with a stub Godot that writes an app."""
 
     def test_exports_and_verifies_a_zipped_app(self) -> None:
         for dialect in (False, True):
