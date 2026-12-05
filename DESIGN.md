@@ -107,6 +107,7 @@ fortressgd init
 fortressgd templates build [--godot X.Y.Z] [--platform windows|linux|macos] [--secret-file PATH]
 fortressgd templates list
 fortressgd export --preset NAME
+fortressgd package --preset NAME --out PATH.dmg|PATH.pkg   (on a Mac, §18.9)
 fortressgd verify PATH.pck|PATH.exe|PATH.zip|PATH.app
 fortressgd secret generate | fortressgd secret status
 fortressgd doctor
@@ -878,9 +879,9 @@ macOS templates are built and protected like the Linux and Windows ones, with tw
 
 **Export** (`fortressgd/core/macos_bundle.py`). A macOS preset (`platform="macOS"`) is exported by the same editor as the other platforms, on any host:
 
-- With `--export-release`, also with the dialect (§8.3). The export path must end in `.zip` or `.app`; `.dmg` and `.pkg` need a Mac's tools, so they are made from the checked app afterwards. `binary_format/architecture` must be `universal`, the only binary the template holds, and the project must import ETC2/ASTC textures (`rendering/textures/vram_compression/import_etc2_astc`), without which Godot refuses a universal export; `export` checks both before Godot runs.
+- With `--export-release`, also with the dialect (§8.3). The export path must end in `.zip` or `.app`: Godot makes `.dmg` and `.pkg` only in a macOS editor build, and the shared export editor is a Linux one. `fortressgd package` makes them from the checked app (below). `binary_format/architecture` must be `universal`, the only binary the template holds, and the project must import ETC2/ASTC textures (`rendering/textures/vram_compression/import_etc2_astc`), without which Godot refuses a universal export; `export` checks both before Godot runs.
 - The checks of §8.3 and §8.4, signing and verify run on the pack in `Contents/Resources/`, taken from the zip into a temporary folder and, once signed, written back with every other entry as it was.
-- `sign_packs` changes the pack after Godot's run, which would break the app's code signature. So with `sign_packs`, the export sets `codesign/codesign = 0` for that run and warns that the app must be signed afterwards (`codesign` or `rcodesign`), as it must be for notarization anyway; a preset that notarizes is refused. The app then carries only the template's own ad-hoc signature, which is enough to run it on Apple silicon (e2e runs such an app). Without `sign_packs`, the preset's own code signing applies.
+- `sign_packs` changes the pack after Godot's run, which would break the app's code signature. So with `sign_packs`, the export sets `codesign/codesign = 0` for that run and warns that the app must be signed afterwards, which `fortressgd package` does, as notarization needs anyway; a preset that notarizes is refused. The app then carries only the template's own ad-hoc signature, which is enough to run it on Apple silicon (e2e runs such an app). Without `sign_packs`, the preset's own code signing applies.
 - The export fails, with Godot's output, when the artifact is not an app bundle holding one pack, and for a Godot tag without macOS templates.
 - When the editor plugin aborts an export, it deletes the pack in a `.app` folder, so `fortressgd export` fails on the missing pack.
 
@@ -888,4 +889,21 @@ macOS templates are built and protected like the Linux and Windows ones, with tw
 
 The `build-templates` Action caches the trees in the repository's Actions cache, keyed by their inputs. Whoever can write that cache can plant objects every later macOS template links; `cache_build_trees: "false"` compiles them on every run instead (THREAT_MODEL.md). A cache saved on a macOS runner does not restore on Linux, so a workflow that exports on Linux hands the template over as an artifact.
 
-Not yet: published build trees, and `.dmg`/`.pkg`.
+**Packaging** (`fortressgd/core/macos_package.py`, #92). `fortressgd package --preset NAME --out X.dmg|X.pkg` runs on a Mac and does what Godot's macOS exporter does after `save_pack`, with Apple's tools, on a copy of the app at the preset's export path:
+
+1. **Verify.** It verifies the app against `.fortressgd.toml` (`verify_with_config`, with the source map export wrote) and refuses one that fails.
+2. **Signing.**
+   - **Kept or signed again.** An app with a valid non-ad-hoc signature keeps it unless `--identity` is given. Otherwise the copy is signed inside out (frameworks and libraries in `Contents/Frameworks` and `Contents/PlugIns`, then the bundle).
+   - **Identity.** `--identity` or the preset's `codesign/identity`; with neither, ad hoc. Ad-hoc signing has no hardened runtime or timestamp, as in Godot.
+   - **Entitlements.** `--entitlements`, else the preset's `codesign/entitlements/custom_file`, else the plist Godot 4.7 maps from the preset's entitlement options (`entitlements_for_preset`, including the App Store team entitlements and the ad-hoc library-validation rule).
+   - **Preset values.** The preset's `codesign/custom_options` are passed on. An App Store preset's provisioning profile is embedded. Sandbox helper executables are refused for now.
+   - **Reading the preset.** The preset's options are read by a parser that keeps multi-line strings, as Godot writes `codesign/entitlements/additional`.
+3. **The container.**
+   - `.dmg`: `hdiutil create -fs HFS+ -volname <app> -srcfolder <folder holding the app>`, as Godot, signed with the app's identity unless ad hoc.
+   - `.pkg`: `productbuild --component <app> /Applications`, signed with `--installer-identity` or `codesign/installer_identity`.
+4. **Notarization** (`--notarize`): `notarytool submit --wait --output-format json`, then `stapler staple` and `stapler validate`; anything but `Accepted` fails with the `notarytool log` command. Credentials are a keychain profile or an App Store Connect API key file (the preset's `notarization/api_*` or Godot's `GODOT_MACOS_NOTARIZATION_API_*` variables). An Apple ID is refused, because notarytool takes its password only as an argument. An ad-hoc app, or an unsigned `.pkg`, is refused.
+5. **The check.** The `.dmg` is mounted read-only (`hdiutil attach -readonly -nobrowse`), or the `.pkg` expanded (`pkgutil --expand-full`). The pack in the one app inside must be byte for byte the verified one, that app must verify again, and `codesign --verify --strict --deep` must pass. The result is built in a temporary folder next to `--out` and moved there only then.
+
+The export is never changed, and Apple's tools get the caller's environment without `FORTRESSGD_SECRET` and the script key variables. A `.zip` is unpacked by FortressGD (keeping modes and framework symlinks, refusing paths or links that leave the app), not by `ditto`. e2e packages the exported apps on `macos-26`: ad hoc, with a throwaway self-signed identity (hardened runtime), and from the `sign_packs` export, and runs the game from each mounted image.
+
+Not yet: published build trees (#93).

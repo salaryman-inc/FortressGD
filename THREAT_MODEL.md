@@ -37,6 +37,8 @@ The machine that builds templates or exports holds the secret and is trusted, as
 - The native build passes only an allowlist of environment variables (`PATH`, `HOME`, `TMPDIR`, locale, Xcode and proxy settings) to the entrypoint, SCons and Godot's dependency scripts. The project secret and any variable Godot's own build reads, such as `SCRIPT_AES256_ENCRYPTION_KEY`, never reach them.
 - The build trees are compiled code that every macOS template is linked against, kept in the cache. The `build-templates` Action restores them from the repository's Actions cache; anyone who can write that cache can plant code in every later macOS template. Set the Action's `cache_build_trees: "false"` if that is not acceptable, and the trees are compiled on every run.
 
+`fortressgd package` (`DESIGN.md` §18.9) signs and notarizes on a Mac with the project's Apple identity. It hands Apple's tools no FortressGD secret, takes notarization credentials as a keychain profile or an API key file rather than a password on a command line, and writes the `.dmg` or `.pkg` only after checking it holds the pack `verify` passed.
+
 ## Consequence
 
 FortressGD is a release toolchain. Treat “stock tools fail on this build” as success. Treat “nobody can ever extract assets” as out of scope. Do not add features that only address the second sentence.
