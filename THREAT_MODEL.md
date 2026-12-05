@@ -38,6 +38,8 @@ The machine that builds templates or exports holds the secret and is trusted, as
 - The build trees are compiled code that every macOS template is linked against, kept in the cache. The `build-templates` Action restores them from the repository's Actions cache; anyone who can write that cache can plant code in every later macOS template. Set the Action's `cache_build_trees: "false"` if that is not acceptable, and the trees are compiled on every run.
 - At a release tag, the Action can instead take the trees from the release (#93). That trusts FortressGD's release workflow, as the build images do: `trees.lock.json` must carry an attestation from this repository's `release.yml` at that tag, on a GitHub-hosted runner, and each archive must match the SHA-256 the lock gives. A tree is compiled with no project, so it holds no secret. `release_build_trees: "false"` turns the fetch off. Trees restored from the Actions cache are not checked against the lock, so `cache_build_trees` still decides whether the cache is trusted.
 
+`fortressgd package` (`DESIGN.md` §18.9) signs and notarizes on a Mac with the project's Apple identity. It hands Apple's tools no FortressGD secret, takes notarization credentials as a keychain profile or an API key file rather than a password on a command line, and writes the `.dmg` or `.pkg` only after checking it holds the pack `verify` passed.
+
 ## Consequence
 
 FortressGD is a release toolchain. Treat “stock tools fail on this build” as success. Treat “nobody can ever extract assets” as out of scope. Do not add features that only address the second sentence.

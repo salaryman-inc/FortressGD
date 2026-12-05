@@ -146,6 +146,37 @@ def build_parser() -> argparse.ArgumentParser:
     exp = sub.add_parser("export", help="production export with derived AES key")
     exp.add_argument("--preset", required=True, help="export preset name")
     exp.add_argument("--secret-file", default=argparse.SUPPRESS, help=secret_file_help)
+    pkg = sub.add_parser(
+        "package",
+        help="on a Mac: sign an exported, verified macOS app and wrap it in a .dmg or .pkg",
+    )
+    pkg.add_argument("--preset", required=True, help="the macOS export preset whose app to package")
+    pkg.add_argument("--out", required=True, help="output path ending in .dmg or .pkg")
+    pkg.add_argument(
+        "--identity",
+        default=None,
+        help='codesign identity, e.g. "Developer ID Application: Name (TEAMID)"; "-" for ad hoc '
+        "(default: the preset's codesign/identity, or keep a valid Developer ID signature)",
+    )
+    pkg.add_argument(
+        "--installer-identity",
+        default=None,
+        help="identity that signs a .pkg (default: the preset's codesign/installer_identity)",
+    )
+    pkg.add_argument(
+        "--entitlements",
+        default=None,
+        metavar="PLIST",
+        help="entitlements file (default: the preset's custom file, or the entitlements Godot maps from the preset)",
+    )
+    pkg.add_argument("--notarize", action="store_true", help="notarize with notarytool and staple the ticket")
+    pkg.add_argument(
+        "--keychain-profile",
+        default=None,
+        metavar="NAME",
+        help="notarytool credentials saved with `xcrun notarytool store-credentials NAME`",
+    )
+    pkg.add_argument("--secret-file", default=argparse.SUPPRESS, help=secret_file_help)
     rep = sub.add_parser(
         "mangle-report",
         help="list the script names mangling leaves readable, and why (needs no secret)",
@@ -345,6 +376,27 @@ def cmd_export(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_package(args: argparse.Namespace) -> int:
+    from fortressgd.core.macos_package import format_package_ok, package_preset
+
+    if args.keychain_profile and not args.notarize:
+        raise UserError("--keychain-profile is for --notarize", NEXT_HELP)
+    result = package_preset(
+        preset_name=args.preset,
+        out=args.out,
+        cwd=Path.cwd(),
+        secret_file=getattr(args, "secret_file", None),
+        environ=os.environ,
+        identity=args.identity,
+        installer_identity=args.installer_identity,
+        entitlements=args.entitlements,
+        notarize_it=args.notarize,
+        keychain_profile=args.keychain_profile,
+    )
+    sys.stdout.write(format_package_ok(result, Path.cwd()) + "\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     parser = build_parser()
@@ -376,6 +428,8 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_templates_list(args)
         if args.command == "export":
             return cmd_export(args)
+        if args.command == "package":
+            return cmd_package(args)
         if args.command == "mangle-report":
             return cmd_mangle_report(args)
         raise UserError("unknown command", NEXT_HELP)

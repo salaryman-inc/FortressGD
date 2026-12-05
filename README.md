@@ -350,8 +350,29 @@ fortressgd templates build --godot 4.7.2 --platform macos
 - The first build compiles Godot once per arch (x86_64 and arm64, about 19 minutes for both on a GitHub-hosted runner) into build trees under the cache directory. Later builds, for any project, recompile one file and relink in them, in about 35 seconds for both arches. A new Xcode or FortressGD release gets new trees. At a release tag, the build-templates Action fetches the release's attested trees instead, when the runner has the Xcode they were built with.
 - The template is one universal binary, packaged as Godot's `macos.zip`. Players need macOS 10.13 (Intel) or 11 (Apple silicon), as for stock Godot 4.7.
 - `templates build` without `--platform` skips `macos` on another host, with a note.
-- Export the macOS preset on any machine: `fortressgd export --preset macOS`. Set its export path to a `.zip` or `.app` (make a `.dmg` or `.pkg` from the checked app afterwards), and Binary Format → Architecture to `universal`, and turn on Project Settings → Rendering → Textures → VRAM Compression → Import ETC2 ASTC, which Godot needs for a universal export. `export` and `verify` check the pack inside the app and scan its executable.
-- With `sign_packs`, `export` writes the pack signature after Godot has built the app, so it turns Godot's code signing off for that run and warns. Sign the app afterwards with `codesign` or `rcodesign`, as notarization needs anyway.
+- Export the macOS preset on any machine: `fortressgd export --preset macOS`. Set its export path to a `.zip` or `.app` (`fortressgd package` makes the `.dmg` or `.pkg`, below), and Binary Format → Architecture to `universal`, and turn on Project Settings → Rendering → Textures → VRAM Compression → Import ETC2 ASTC, which Godot needs for a universal export. `export` and `verify` check the pack inside the app and scan its executable.
+- With `sign_packs`, `export` writes the pack signature after Godot has built the app, so it turns Godot's code signing off for that run and warns. `fortressgd package` signs it again.
+
+#### .dmg and .pkg
+
+Godot makes `.dmg` and `.pkg` files only in a macOS build of the editor, and FortressGD exports with a Linux one. So on a Mac, after `export`, run:
+
+```bash
+fortressgd package --preset macOS --out build/Game.dmg \
+  --identity "Developer ID Application: Your Name (TEAMID)" \
+  --notarize --keychain-profile fortressgd-notary
+```
+
+- **Verify first.** `package` verifies the exported app first, as `fortressgd verify` does, and refuses one that fails. It works on a copy; the export is not changed.
+- **Signing.** It signs the copy inside out, with hardened runtime, using `--identity` or the preset's `codesign/identity`.
+  - **Entitlements** are the ones Godot maps from the preset's Code Signing → Entitlements options, or the preset's custom file, or `--entitlements FILE`.
+  - **No identity:** the app is signed ad hoc, which is fine for testing but is blocked by Gatekeeper once downloaded, and cannot be notarized.
+  - **Already signed:** an app that already carries a valid signature (Godot signed it with rcodesign, without `sign_packs`) keeps it unless you pass `--identity`. Only a `Developer ID Application` signature can be notarized, and `--entitlements` needs `--identity`, since it changes the signature.
+- **The container.**
+  - `.dmg`: made with `hdiutil`, as Godot makes it (HFS+, the app at the top), and signed with the same identity (for a kept signature, only when this Mac's keychains hold that identity; otherwise it warns and leaves the image unsigned).
+  - `.pkg`: made with `productbuild` to install into `/Applications`, and signed with `--installer-identity` or the preset's `codesign/installer_identity`.
+- **Notarization.** `--notarize` submits the result with `notarytool`, waits, and staples the ticket. It needs a keychain profile (`xcrun notarytool store-credentials fortressgd-notary`, once per Mac) or an App Store Connect API key from the preset's notarization options (or `GODOT_MACOS_NOTARIZATION_API_UUID`, `_API_KEY` and `_API_KEY_ID`). An Apple ID and password are refused, because the password would go on a command line; store them in a keychain profile instead.
+- **The check.** Last, `package` mounts the image read-only (or expands the installer). It fails unless the pack inside is byte for byte the verified one, the app in it verifies again, and its code signature is valid. The output is written only when all of that passes.
 
 ---
 
@@ -431,6 +452,7 @@ fortressgd secret generate | fortressgd secret status
 fortressgd templates build [--godot X.Y.Z] [--platform windows|linux|macos]
 fortressgd templates list
 fortressgd export --preset NAME
+fortressgd package --preset NAME --out PATH.dmg|PATH.pkg [--identity ID] [--installer-identity ID] [--entitlements PLIST] [--notarize [--keychain-profile NAME]]
 fortressgd verify PATH.pck|PATH.exe|PATH.zip|PATH.app [--executable PATH] [--map FILE]
 fortressgd mangle-report [--json] [--all]
 ```
@@ -446,6 +468,7 @@ Every command accepts `--secret-file PATH`. `--platform` is repeatable (`--platf
 | `templates build` | Build `template_release` for `(godot, secret_hash, platform, key_epoch)`: relink in the release's pinned build image for a dialect template, or compile in Docker. `--from-source`, `--image REF`, `--editor`. |
 | `templates list` | Names of cached templates. |
 | `export` | Production export with derived AES key (and dialect/mangle/sign when enabled), then `verify` when `verify_on_export` is true, which also byte-scans the executable next to a separate `.pck`. |
+| `package` | On a Mac: verify the macOS app `export` wrote, sign a copy, wrap it in a `.dmg` or `.pkg`, notarize it when asked, and check that the result holds the verified pack (see [.dmg and .pkg](#dmg-and-pkg)). |
 | `verify` | List packed paths and fail (exit 2) on leaked files, unencrypted scripts, shader comments, and bytes that must not ship: secret material, and on protected builds FortressGD fingerprints, KeyDot anchor strings and a stock pack header in a dialect build. `--executable PATH` byte-scans the game executable as well. With `rewrite_scenes`, fails on a renamed name left in a packed scene or resource; `--map FILE` names the source map when it is not the one export wrote for this artifact. Reports the file and offset, never a secret value. |
 | `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, engine class member, `class_name`, `fortressgd:keep`) with the file responsible. With `rewrite_scenes` on, reports what that export renames. Needs no secret. `--json` for the full report, `--all` for every name. |
 | `verify` | List packed paths; fail on leaked excludes, shipped `.pdb` files or source maps next to the artifact, shaders that still contain comments, unencrypted bodies in an encrypted pack, leftover debug tables, or bad signatures. |
