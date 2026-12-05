@@ -55,6 +55,7 @@ UPSTREAM_FILES = (
     "modules/gdscript/gdscript_tokenizer_buffer.cpp",
     "modules/gdscript/gdscript_byte_codegen.h",
     "modules/gdscript/gdscript_vm.cpp",
+    "platform/macos/detect.py",
 )
 
 # At the pinned commit (fortressgd/patches/<tag>/godot-commit), as builds clone it.

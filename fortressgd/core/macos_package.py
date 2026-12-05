@@ -174,7 +174,7 @@ def entitlements_for_preset(options: dict[str, str], *, ad_hoc: bool, has_librar
         for option, key in _SANDBOX_BOOL_ENTITLEMENTS:
             if _bool(options, "codesign/entitlements/app_sandbox/" + option):
                 keys.append((key, None))
-        # Godot 4.7.2 writes com.apple.security.files.<kind>.*, also for pictures,
+        # Godot 4.6.2 and 4.7.2 write com.apple.security.files.<kind>.*, also for pictures,
         # music and movies (Apple documents com.apple.security.assets.* for those).
         for kind in _SANDBOX_FILE_ENTITLEMENTS:
             level = _int(options, "codesign/entitlements/app_sandbox/files_" + kind)
@@ -517,7 +517,7 @@ def notary_credentials(options: dict[str, str], environ: dict[str, str], keychai
 def notarize(path: Path, credentials: list[str], team_id: str, env: dict[str, str]) -> str:
     args = ["xcrun", "notarytool", "submit", str(path), "--wait", "--no-progress", "--output-format", "json"]
     args += credentials
-    # As Godot 4.7.2 does, with an API key too.
+    # As Godot 4.6.2 and 4.7.2 do, with an API key too.
     if team_id and "--keychain-profile" not in credentials:
         args += ["--team-id", team_id]
     out = _run(args, env, "notarytool submit")

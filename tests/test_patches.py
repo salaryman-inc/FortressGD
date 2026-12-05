@@ -26,12 +26,21 @@ _STRINGIFYING_MACROS = {
 }
 
 
+# Sources compiled into templates; a patch may also touch build scripts.
+_COMPILED_SUFFIXES = (".c", ".cc", ".cpp", ".h", ".hpp", ".inc", ".m", ".mm")
+
+
 def _added_code_lines(patch: Path) -> list[tuple[int, str]]:
-    """(line number, code) for each line a patch adds, comments removed."""
+    """(line number, code) for each line a patch adds to a C, C++ or Objective-C
+    source, comments removed."""
     out = []
     in_block = False
+    compiled = False
     for number, line in enumerate(patch.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.startswith("+") or line.startswith("+++"):
+        if line.startswith("+++"):
+            compiled = line.endswith(_COMPILED_SUFFIXES)
+            continue
+        if not compiled or not line.startswith("+"):
             continue
         code = line[1:]
         stripped = code.strip()

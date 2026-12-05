@@ -644,7 +644,7 @@ def export_preset(
 
         if not macos_supported(patch_dir_for_tag(godot_ver, patches_root())):
             raise UserError(
-                "macOS exports are protected from Godot {0}; this project uses {1}".format(
+                "macOS exports are supported for Godot {0} only; this project uses {1}".format(
                     ", ".join(macos_tags()), godot_ver
                 ),
                 NEXT_DOCTOR,

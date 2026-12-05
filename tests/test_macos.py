@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,22 @@ from fortressgd.generator.generate import render_gen_cpp
 from tests.support import PKG, seed_mini_godot_tree
 
 TAG = "4.7.2"
+
+
+def _patches_without_macos(dest: Path, tag: str) -> Path:
+    """A copy of the shipped patches whose `tag` has no macOS dependencies."""
+    root = dest / "patches"
+    shutil.copytree(PKG / "patches", root)
+    deps = root / tag / "build-deps.sh"
+    deps.write_text(deps.read_text(encoding="utf-8").replace('"$platform" = "macos"', '"$platform" = "none"'),
+                    encoding="utf-8")
+    return root
+
+
+def base_pythonpath() -> str:
+    from tests.support import base_env
+
+    return base_env()["PYTHONPATH"]
 SECRET_A = bytes(range(SECRET_BYTES))
 SECRET_B = bytes(range(1, SECRET_BYTES + 1))
 
@@ -368,8 +385,39 @@ class MacTemplatePlumbingTests(unittest.TestCase):
 
     def test_only_tags_whose_deps_support_macos(self) -> None:
         self.assertTrue(macos.macos_supported(PKG / "patches" / "4.7.2"))
-        self.assertFalse(macos.macos_supported(PKG / "patches" / "4.6.2"))
-        self.assertEqual(macos.macos_tags(PKG / "patches"), ["4.7.2"])
+        self.assertTrue(macos.macos_supported(PKG / "patches" / "4.6.2"))
+        self.assertEqual(macos.macos_tags(PKG / "patches"), ["4.6.2", "4.7.2"])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _patches_without_macos(Path(tmp), "4.6.2")
+            self.assertFalse(macos.macos_supported(root / "4.6.2"))
+            self.assertEqual(macos.macos_tags(root), ["4.7.2"])
+
+    @unittest.skipIf(shutil.which("sh") is None, "needs a POSIX shell")
+    def test_macos_deps_flags_name_no_host_path(self) -> None:
+        # A build tree is kept and may be published or moved: the SCons arguments
+        # its build-deps.sh prints are recorded with it and must stay true
+        # wherever it lands. Downloads and unpacking are stubbed out.
+        for tag in macos.macos_tags(PKG / "patches"):
+            with self.subTest(tag=tag), tempfile.TemporaryDirectory() as tmp:
+                tree = Path(tmp) / "godot"
+                tree.mkdir()
+                bindir = Path(tmp) / "bin"
+                bindir.mkdir()
+                for tool in ("python3", "curl", "unzip", "tar"):
+                    _tool(bindir / tool, "#!/bin/sh\ncat >/dev/null\n")
+                proc = subprocess.run(
+                    ["sh", str(PKG / "patches" / tag / "build-deps.sh"), "macos"],
+                    cwd=str(tree), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                    env={"PATH": str(bindir) + os.pathsep + "/usr/bin:/bin", "HOME": tmp},
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                flags = proc.stdout.split()
+                self.assertIn("vulkan=yes", flags)
+                self.assertTrue(any(f.startswith("vulkan_sdk_path=") for f in flags), flags)
+                for flag in flags:
+                    # A path after "=", ",", or a -I, -L, -F or -isystem prefix.
+                    self.assertIsNone(re.search(r"(^|[=,]|-I|-L|-F|-isystem)/", flag), flag)
+                self.assertNotIn(tmp, proc.stdout)
 
     def _build(self, platforms: list[str], **kw) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,8 +432,8 @@ class MacTemplatePlumbingTests(unittest.TestCase):
                 self._build(["linux", "macos"])
             self.assertIn("built on a Mac", str(ctx.exception))
             docker.assert_not_called()
-            with self.assertRaises(UserError) as ctx:
-                self._build(["macos"], godot="4.6.2")
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaises(UserError) as ctx:
+                self._build(["macos"], godot="4.6.2", patches_dir=_patches_without_macos(Path(tmp), "4.6.2"))
             self.assertIn("not available for Godot 4.6.2", str(ctx.exception))
             self.assertIn("4.7.2", str(ctx.exception))
             with self.assertRaises(UserError) as ctx:
@@ -697,9 +745,20 @@ class MacExportTests(MacProjectMixin, unittest.TestCase):
             root = self._project(tmp)
             toml = root / ".fortressgd.toml"
             toml.write_text(toml.read_text(encoding="utf-8").replace('godot = "4.7.2"', 'godot = "4.6.2"'), encoding="utf-8")
-            proc = self._export(root)
+            # Every shipped tag builds macOS templates; a later tag may not. The CLI
+            # runs in its own process, so a sitecustomize there treats 4.6.2 as one.
+            hook = Path(tmp) / "hook"
+            hook.mkdir()
+            (hook / "sitecustomize.py").write_text(
+                "from pathlib import Path\n"
+                "import fortressgd.core.macos as m\n"
+                "_real = m.macos_supported\n"
+                "m.macos_supported = lambda d: Path(d).name != '4.6.2' and _real(d)\n",
+                encoding="utf-8",
+            )
+            proc = self._export(root, PYTHONPATH=str(hook) + os.pathsep + base_pythonpath())
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("macOS exports are protected from Godot 4.7.2", proc.stderr)
+            self.assertIn("macOS exports are supported for Godot 4.7.2 only; this project uses 4.6.2", proc.stderr)
 
     def test_an_export_that_is_not_an_app_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -669,7 +669,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        godot: ["4.7.2"]
+        godot: ["4.6.2", "4.7.2"]
     env:
       PROJ: ${{ github.workspace }}/../proj
     steps:
@@ -736,17 +736,6 @@ jobs:
       - name: Build the -sig template
         working-directory: ${{ env.PROJ }}
         run: fortressgd templates build --godot "${{ matrix.godot }}" --platform macos --require-signature
-      # tar keeps file modes, which artifacts drop. Only the templates: the build
-      # trees stay on this runner.
-      - name: Pack the built templates
-        run: tar -C "$HOME/.cache/fortressgd" -cf "$RUNNER_TEMP/built-macos.tar" templates
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: macos-template-${{ matrix.godot }}
-          path: ${{ runner.temp }}/built-macos.tar
-          if-no-files-found: error
-          retention-days: 1
-
       # DESIGN.md §14 and §18.9: a relink in the same build trees gives the same
       # bytes, so anyone with the secret and the same Xcode can check a template.
       - name: Relink the same project again; the template must not change
@@ -755,10 +744,14 @@ jobs:
           set -euo pipefail
           cache="$HOME/.cache/fortressgd/templates"
           name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
+          echo "FIRST_NAME=$name" >> "$GITHUB_ENV"
           mv "$cache/$name" "$RUNNER_TEMP/first.zip"
+          # Kept for the upload below when a later relink gives other bytes.
+          mkdir -p "$RUNNER_TEMP/zipdiff" && cp "$RUNNER_TEMP/first.zip" "$RUNNER_TEMP/zipdiff/"
           start=$(date +%s)
           fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
           secs=$(( $(date +%s) - start ))
+          cp "$cache/$name" "$RUNNER_TEMP/zipdiff/again.zip"
           cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
           echo "Godot ${{ matrix.godot }} macOS: a warm relink of the same project took ${secs}s and gave the same template" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -772,6 +765,24 @@ jobs:
           secs=$(( $(date +%s) - start ))
           echo "Godot ${{ matrix.godot }} macOS: warm relink for a second project took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # tar keeps file modes, which artifacts drop. Only the templates, both
+      # projects', and the second project's throwaway secret, which macos-export
+      # uses to make another project's app of the same tag: the build trees stay
+      # on this runner.
+      - name: Pack the built templates
+        run: |
+          set -euo pipefail
+          tar -C "$HOME/.cache/fortressgd" -cf "$RUNNER_TEMP/built-macos.tar" templates
+          mkdir -p "$RUNNER_TEMP/macos-template-out"
+          mv "$RUNNER_TEMP/built-macos.tar" "$RUNNER_TEMP/macos-template-out/"
+          cp "$RUNNER_TEMP/second.secret" "$RUNNER_TEMP/macos-template-out/"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-template-${{ matrix.godot }}
+          path: ${{ runner.temp }}/macos-template-out/
+          if-no-files-found: error
+          retention-days: 1
+
       # Each relink removes the project's generated code from the trees again.
       - name: The build trees hold no secret material
         working-directory: ${{ env.PROJ }}
@@ -780,6 +791,19 @@ jobs:
           python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" "$HOME/.cache/fortressgd/build-trees"
           python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" --secret-file "$RUNNER_TEMP/second.secret" \
             "$HOME/.cache/fortressgd/build-trees"
+
+      # The trees are shared by every project on the machine: another project's
+      # relink in between must not change this project's template.
+      - name: Relink the first project after the second; the template must not change
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          cache="$HOME/.cache/fortressgd/templates"
+          rm "$cache/$FIRST_NAME"
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
+          cp "$cache/$FIRST_NAME" "$RUNNER_TEMP/zipdiff/after-second.zip"
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$FIRST_NAME"
+          echo "Godot ${{ matrix.godot }} macOS: after the second project's relink, the first project's template is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
 
       # Published build trees (#93): pack the trees as a release does, then, in an
       # empty cache, fetch them the way the build-templates Action does and relink.
@@ -812,9 +836,18 @@ jobs:
           compiled="$(grep -c 'Compiling' "$RUNNER_TEMP/imported.log" || true)"
           [ "$compiled" -le 2 ] || { echo "the relink in imported trees compiled $compiled files"; exit 1; }
           cache="$HOME/.cache/fortressgd/templates"
-          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
-          cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
+          cp "$cache/$FIRST_NAME" "$RUNNER_TEMP/zipdiff/imported.zip"
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$FIRST_NAME"
           echo "Godot ${{ matrix.godot }} macOS: packing the trees took ${packed}s, importing them ${imported}s, and a relink in them ${relinked}s; the template is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
+      # Templates of one project that should be identical but are not, to find
+      # what differs.
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-template-diff-${{ matrix.godot }}
+          path: ${{ runner.temp }}/zipdiff/
+          if-no-files-found: ignore
+          retention-days: 3
 
   # The macOS preset exported on Linux by the shared editor: Godot's macOS
   # exporter puts the dialect pack in the app, FortressGD checks and verifies it.
@@ -826,7 +859,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        godot: ["4.7.2"]
+        godot: ["4.6.2", "4.7.2"]
     env:
       PROJ: ${{ github.workspace }}/../proj
     steps:
@@ -873,6 +906,19 @@ jobs:
               sys.exit("error: the macOS export holds a stock GDPC pack")
           PY
           echo "PCK=$pck" >> "$GITHUB_ENV"
+      # A second project of the same Godot tag, with its own secret and dialect,
+      # for macos-run's check that the app refuses another project's pack. A pack
+      # of the other tag would be refused for its engine version alone.
+      - name: Export a second project's app
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          second="$RUNNER_TEMP/macos-template/second.secret"
+          chmod 600 "$second"
+          fortressgd export --preset macOS --secret-file "$second"
+          fortressgd verify build/macos/game.zip --secret-file "$second"
+          cp build/macos/game.zip "$RUNNER_TEMP/macos-app/game-other.zip"
+          rm build/macos/game.zip
       # sign_packs: export turns Godot's code signing off for the run and signs
       # the pack in the app; the -sig template refuses it unsigned.
       - name: Export and verify with sign_packs
@@ -902,23 +948,18 @@ jobs:
   # pack from another project.
   macos-run:
     name: Run the macOS app (Godot ${{ matrix.godot }})
-    needs: [macos-export, dialect]
+    needs: macos-export
     runs-on: macos-26
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        godot: ["4.7.2"]
+        godot: ["4.6.2", "4.7.2"]
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: macos-app-${{ matrix.godot }}
           path: ${{ runner.temp }}/macos-app
-      # The 4.6.2 project of this run has its own secret and dialect.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: dialect-pack-4.6.2
-          path: ${{ runner.temp }}/other-pack
       - name: Run the app
         run: |
           set -euo pipefail
@@ -970,8 +1011,12 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
+          # The second project's pack: same Godot tag, its own secret and dialect.
+          ditto -x -k macos-app/game-other.zip other
+          other="$(find other -path '*.app/Contents/Resources/*.pck')"
           pck="$(find "$APP/Contents/Resources" -name '*.pck')"
-          cp other-pack/game.pck "$pck"
+          cmp -s "$other" "$pck" && { echo "error: the two projects' packs are identical" >&2; exit 1; }
+          cp "$other" "$pck"
           if python3 - "$EXE" <<'PY'
           import subprocess, sys
           try:
@@ -998,7 +1043,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        godot: ["4.7.2"]
+        godot: ["4.6.2", "4.7.2"]
     env:
       PROJ: ${{ github.workspace }}/../proj
     steps:
