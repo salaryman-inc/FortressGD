@@ -52,6 +52,11 @@ TEMPLATE_APP = "macos_template.app"
 APP_SKELETON = Path("misc") / "dist" / TEMPLATE_APP
 # The SCons the CI and release runs use; `pip install "fortressgd[macos]"` installs it.
 SCONS_VERSION = "4.10.1"
+# The Xcode release builds and the build-templates Action select on GitHub's
+# macos-26 runners (/Applications/Xcode_<version>.app), so their toolchain, and so
+# their build tree names, match the trees a release publishes (#93). The runner's
+# default Xcode moves with each image update.
+PINNED_XCODE = "26.6"
 BUILD_TREES_DIR = "build-trees"
 TREE_READY = Path(".fortressgd") / "ready"
 # The entrypoint's SCons output, kept in the tree; a compiler message can quote the
@@ -457,6 +462,86 @@ def _merged_manifest(per_arch: dict[str, Path]) -> dict:
     return merged
 
 
+def _entry_common(tag: str, tag_dir: Path, root: Path, dialect: bool, generator: int) -> dict[str, str]:
+    from fortressgd.core.templates import godot_git_tag
+
+    return {
+        "GODOT_VERSION": godot_git_tag(tag),
+        "FGD_GODOT": tag,
+        "FGD_PLATFORM": MACOS,
+        "PATCHES_DIR": str(tag_dir),
+        "FORTRESSGD_COMMON": str(root / "common"),
+        "FGD_DIALECT": "1" if dialect else "0",
+        "FGD_GENERATOR": str(generator),
+    }
+
+
+def _compile_tree(
+    tree: Path,
+    inputs: str,
+    tag: str,
+    arch: str,
+    common: dict[str, str],
+    patchset: str,
+    env: dict[str, str],
+    needles: Sequence[tuple[str, bytes]],
+    placeholder: Path,
+) -> None:
+    """Compile this arch's build tree against the placeholder, unless it is ready.
+    The caller holds the tree's lock."""
+    if (tree / TREE_READY).is_file():
+        return
+    if tree.exists():
+        shutil.rmtree(tree)
+    print(
+        "fortressgd: compiling the Godot {0} macOS {1} build tree once; "
+        "later template builds relink in it".format(tag, arch),
+        file=sys.stderr,
+        flush=True,
+    )
+    with tempfile.TemporaryDirectory(prefix="fortressgd-prebuild-") as pre:
+        _run_entrypoint(
+            _entry_env(env, dict(common, FGD_ARCH=arch, FGD_MODE="prebuild",
+                                 FGD_PATCHSET=patchset, GODOT_SRC=str(tree), OUT_DIR=pre)),
+            needles,
+            "{0} build tree".format(arch),
+        )
+    _prune_tree(tree, arch)
+    scrub_tree(tree, placeholder)
+    (tree / TREE_READY).write_text(json.dumps({"inputs": inputs}) + "\n", encoding="utf-8")
+    _remove_stale_trees(tree)
+
+
+def prebuild_trees(
+    tag: str,
+    *,
+    cache_dir: str | Path | None = None,
+    environ: dict[str, str] | None = None,
+    patches_dir: Path | None = None,
+) -> dict[str, Path]:
+    """Compile both arches' build trees for a tag, with no project: what a release
+    publishes (DESIGN.md §18.9). Returns the ready tree of each arch."""
+    from fortressgd.core.patches import patchset_id, template_patchset_inputs
+    from fortressgd.generator.codeseed import CODEGEN_VERSION
+
+    root = patches_root() if patches_dir is None else Path(patches_dir)
+    tag_dir = patch_dir_for_tag(tag, root)
+    require_macos_tag(tag, tag_dir, root)
+    patchset = patchset_id(template_patchset_inputs(tag_dir))
+    env = tool_environ(environ)
+    toolchain = detect_toolchain(environ)
+    common = _entry_common(tag, tag_dir, root, True, CODEGEN_VERSION)
+    placeholder = root / "common" / "fortressgd_gen_placeholder.cpp"
+    trees: dict[str, Path] = {}
+    for arch in MACOS_ARCHS:
+        inputs = tree_inputs_id(tag, arch, patchset, toolchain, root)
+        tree = tree_path(cache_dir, tag, arch, inputs)
+        with _locked(tree.with_name(tree.name + ".lock")):
+            _compile_tree(tree, inputs, tag, arch, common, patchset, env, (), placeholder)
+        trees[arch] = tree
+    return trees
+
+
 def build_macos_template(
     *,
     tag: str,
@@ -483,19 +568,9 @@ def build_macos_template(
     The caller has checked the host and the tag, scans the result for secret
     material and copies it into the template cache.
     """
-    from fortressgd.core.templates import godot_git_tag
-
     env = tool_environ(environ)
     toolchain = detect_toolchain(environ)
-    common = {
-        "GODOT_VERSION": godot_git_tag(tag),
-        "FGD_GODOT": tag,
-        "FGD_PLATFORM": MACOS,
-        "PATCHES_DIR": str(tag_dir),
-        "FORTRESSGD_COMMON": str(root / "common"),
-        "FGD_DIALECT": "1" if dialect else "0",
-        "FGD_GENERATOR": str(generator),
-    }
+    common = _entry_common(tag, tag_dir, root, dialect, generator)
     project = {
         "FGD_PATCHSET": patchset,
         "FGD_SECRET_HASH": secrethash,
@@ -523,26 +598,7 @@ def build_macos_template(
                 tree = tree_path(cache_dir, tag, arch, inputs)
                 trees[arch] = inputs
                 with _locked(tree.with_name(tree.name + ".lock")):
-                    if not (tree / TREE_READY).is_file():
-                        if tree.exists():
-                            shutil.rmtree(tree)
-                        print(
-                            "fortressgd: compiling the Godot {0} macOS {1} build tree once; "
-                            "later template builds relink in it".format(tag, arch),
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        with tempfile.TemporaryDirectory(prefix="fortressgd-prebuild-") as pre:
-                            _run_entrypoint(
-                                _entry_env(env, dict(common, FGD_ARCH=arch, FGD_MODE="prebuild",
-                                                     FGD_PATCHSET=patchset, GODOT_SRC=str(tree), OUT_DIR=pre)),
-                                needles,
-                                "{0} build tree".format(arch),
-                            )
-                        _prune_tree(tree, arch)
-                        scrub_tree(tree, placeholder)
-                        (tree / TREE_READY).write_text(json.dumps({"inputs": inputs}) + "\n", encoding="utf-8")
-                        _remove_stale_trees(tree)
+                    _compile_tree(tree, inputs, tag, arch, common, patchset, env, needles, placeholder)
                     since = time.time() - 2
                     try:
                         _run_entrypoint(
@@ -608,9 +664,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     key = sub.add_parser("tree-key", help="print 12 hex naming this Mac's build trees for a Godot tag")
     key.add_argument("--godot", required=True)
+    sub.add_parser("xcode-pin", help="print the Xcode version releases build macOS trees with")
     args = parser.parse_args(argv)
     if args.command == "tree-key":
         print(tree_set_id(args.godot))
+    elif args.command == "xcode-pin":
+        print(PINNED_XCODE)
     return 0
 
 
