@@ -164,5 +164,19 @@ class TreeArchiveTests(unittest.TestCase):
             macos_trees.read_lock(self.tmp / "bad.json")
 
 
+class XcodePinTests(unittest.TestCase):
+    def test_pin_is_printed_and_used_by_the_workflows(self) -> None:
+        from fortressgd.core import macos
+
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(macos.main(["xcode-pin"]), 0)
+        self.assertEqual(out.getvalue().strip(), macos.PINNED_XCODE)
+        root = Path(__file__).resolve().parents[1]
+        for path in (".github/workflows/release.yml", ".github/workflows/e2e.yml", "actions/build-templates/action.yml"):
+            text = (root / path).read_text(encoding="utf-8")
+            self.assertIn("fortressgd.core.macos xcode-pin", text, path)
+            self.assertIn('/Applications/Xcode_${v}.app/Contents/Developer', text, path)
+
+
 if __name__ == "__main__":
     unittest.main()

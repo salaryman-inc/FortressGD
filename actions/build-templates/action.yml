@@ -23,6 +23,14 @@ inputs:
     description: "With platforms macos: cache the compiled build trees between runs (\"true\") or compile them every run (\"false\")"
     required: false
     default: "true"
+  release_build_trees:
+    description: "With platforms macos, at a release tag: fetch the release's attested build trees instead of compiling them (\"true\") or compile them (\"false\")"
+    required: false
+    default: "true"
+  xcode:
+    description: "With platforms macos: \"pinned\" selects the Xcode release build trees are made with, when the runner has it; \"runner\" keeps the runner's selected Xcode"
+    required: false
+    default: "pinned"
   scan_paths:
     description: "Extra comma-separated paths (e.g. a source-map directory) to scan for secret material before the job ends"
     required: false
@@ -118,6 +126,7 @@ runs:
       working-directory: ${{ github.action_path }}/../..
       env:
         GODOT_VERSION: ${{ inputs.godot_version }}
+        XCODE: ${{ inputs.xcode }}
       run: |
         set -euo pipefail
         if [ "$RUNNER_OS" != "macOS" ]; then
@@ -129,6 +138,21 @@ runs:
         "$venv/bin/python" -m pip install --quiet "scons==4.10.1"
         echo "FGD_PYTHON=$venv/bin/python" >> "$GITHUB_ENV"
         echo "$venv/bin" >> "$GITHUB_PATH"
+        # Build tree names cover the Xcode version, so a release's trees serve only
+        # runners on the Xcode it pins (DESIGN.md §18.9).
+        if [ "$XCODE" = "pinned" ]; then
+          v="$("$venv/bin/python" -m fortressgd.core.macos xcode-pin)"
+          d="/Applications/Xcode_${v}.app/Contents/Developer"
+          if [ -d "$d" ]; then
+            export DEVELOPER_DIR="$d"
+            echo "DEVELOPER_DIR=$d" >> "$GITHUB_ENV"
+          else
+            echo "::notice::Xcode $v is not on this runner; using its selected Xcode, so release build trees will not match"
+          fi
+        elif [ "$XCODE" != "runner" ]; then
+          echo "error: xcode must be \"pinned\" or \"runner\"" >&2
+          exit 1
+        fi
         key="$("$venv/bin/python" -m fortressgd.core.macos tree-key --godot "$GODOT_VERSION")"
         printf '%s\n' "$key" | grep -Eq '^[0-9a-f]{12}$' || { echo "error: no build tree key" >&2; exit 1; }
         echo "tree_key=$key" >> "$GITHUB_OUTPUT"
@@ -150,6 +174,7 @@ runs:
     # it for that tag, and put it where the CLI looks. On any other ref, templates
     # build compiles the build image on the runner instead, which takes far longer.
     - name: Fetch the release's pinned build images
+      id: release
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
@@ -172,6 +197,8 @@ runs:
           echo "::notice::build-templates@$ACTION_REF is not a release; the build image is compiled on this runner"
           exit 0
         fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"
         dir="$RUNNER_TEMP/fortressgd-pins"
         mkdir -p "$dir"
         if ! gh release download "$tag" --repo "$ACTION_REPO" --pattern images.lock.json --dir "$dir" --clobber; then
@@ -186,6 +213,46 @@ runs:
         gh attestation verify "$dir/images.lock.json" "${verify[@]}"
         cp "$dir/images.lock.json" fortressgd/images.lock.json
         echo "Pinned build images from release $tag" >> "$GITHUB_STEP_SUMMARY"
+
+    # The same for macOS build trees (#93): the release lists each tree archive and
+    # its SHA-256 in trees.lock.json, which its release workflow attested. Only
+    # trees this runner's toolchain would compile itself, and does not have, are
+    # fetched; each is checked against the lock as it is unpacked.
+    - name: Fetch the release's macOS build trees
+      if: contains(inputs.platforms, 'macos') && inputs.release_build_trees == 'true' && steps.release.outputs.tag != ''
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        ACTION_REPO: ${{ github.action_repository }}
+        TAG: ${{ steps.release.outputs.tag }}
+        SHA: ${{ steps.release.outputs.sha }}
+        GODOT_VERSION: ${{ inputs.godot_version }}
+      working-directory: ${{ github.action_path }}/../..
+      run: |
+        set -euo pipefail
+        dir="$RUNNER_TEMP/fortressgd-trees"
+        mkdir -p "$dir"
+        if ! gh release download "$TAG" --repo "$ACTION_REPO" --pattern trees.lock.json --dir "$dir" --clobber; then
+          echo "::notice::release $TAG has no trees.lock.json; the build trees are compiled on this runner"
+          exit 0
+        fi
+        verify=(--repo "$ACTION_REPO" --signer-workflow "$ACTION_REPO/.github/workflows/release.yml"
+          --source-ref "refs/tags/$TAG" --deny-self-hosted-runners)
+        if [ -n "$SHA" ]; then
+          verify+=(--source-digest "$SHA")
+        fi
+        gh attestation verify "$dir/trees.lock.json" "${verify[@]}"
+        "$FGD_PYTHON" -m fortressgd.core.macos_trees wanted --lock "$dir/trees.lock.json" --godot "$GODOT_VERSION" > "$dir/wanted"
+        if [ ! -s "$dir/wanted" ]; then
+          echo "::notice::no build tree in release $TAG is for this runner's toolchain, or all are here already"
+          exit 0
+        fi
+        while read -r asset sha256; do
+          gh release download "$TAG" --repo "$ACTION_REPO" --pattern "$asset" --dir "$dir" --clobber < /dev/null
+          "$FGD_PYTHON" -m fortressgd.core.macos_trees import "$dir/$asset" --sha256 "$sha256" < /dev/null
+          rm -f "$dir/$asset"
+          echo "Build tree $asset from release $TAG" >> "$GITHUB_STEP_SUMMARY"
+        done < "$dir/wanted"
 
     - name: Build templates
       shell: bash

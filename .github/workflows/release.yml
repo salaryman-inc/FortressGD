@@ -3,8 +3,9 @@ name: Release
 # Runs only on v* tags, which only repository admins can create (the "Release
 # tags" ruleset, .github/rulesets/release-tags.json). It publishes the build images
 # to GHCR, writes their digests into the CLI's images.lock.json, builds the wheel
-# and sdist with that file inside, attests everything, and creates a draft GitHub
-# release for a maintainer to publish (DESIGN.md §18.4, docs/releasing.md).
+# and sdist with that file inside, builds the macOS build trees on a Mac (#93),
+# attests everything, and creates a draft GitHub release for a maintainer to
+# publish (DESIGN.md §18.4, docs/releasing.md).
 on:
   push:
     tags: ["v*"]
@@ -87,11 +88,62 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # macOS build trees for the build-templates Action to fetch instead of compiling
+  # (#93, DESIGN.md §18.9). Built with no project, so they hold no secret; a tree
+  # is used only on a Mac whose toolchain gives the same tree name.
+  macos-trees:
+    name: Build the macOS build trees (Godot ${{ matrix.godot }})
+    needs: check
+    runs-on: macos-26
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: true
+      matrix:
+        godot: ["4.7.2"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m pip install ".[macos]"
+      - name: Select the pinned Xcode
+        run: |
+          set -euo pipefail
+          v="$(python -m fortressgd.core.macos xcode-pin)"
+          d="/Applications/Xcode_${v}.app/Contents/Developer"
+          # Trees from another Xcode would match no user's runner: fail instead.
+          [ -d "$d" ] || { echo "::error::Xcode $v is not on this runner"; exit 1; }
+          echo "DEVELOPER_DIR=$d" >> "$GITHUB_ENV"
+      - name: Build and pack the trees
+        env:
+          GODOT: ${{ matrix.godot }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          python -m fortressgd.release macos-trees --godot "$GODOT" --out "$RUNNER_TEMP/trees"
+          ls -l "$RUNNER_TEMP/trees" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: ${{ runner.temp }}/trees/*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trees-${{ matrix.godot }}
+          path: ${{ runner.temp }}/trees
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
   release:
     name: Pin the images, build and attest the CLI, draft the release
-    needs: images
+    needs: [images, macos-trees]
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     permissions:
       contents: write
       id-token: write
@@ -108,6 +160,15 @@ jobs:
           pattern: image-*
           merge-multiple: true
           path: ${{ runner.temp }}/images
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: trees-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/trees
+      - name: Write trees.lock.json
+        run: |
+          python -m fortressgd.release write-trees-lock --commit "$GITHUB_SHA" \
+            --out "$RUNNER_TEMP/trees/trees.lock.json" "$RUNNER_TEMP"/trees/*.trees.json
       - name: Write images.lock.json
         run: python -m fortressgd.release write-lock --commit "$GITHUB_SHA" "$RUNNER_TEMP"/images/image-*.json
       - name: Build the wheel and sdist
@@ -142,11 +203,13 @@ jobs:
             dist/*.whl
             dist/*.tar.gz
             fortressgd/images.lock.json
+            ${{ runner.temp }}/trees/trees.lock.json
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cp fortressgd/images.lock.json dist/images.lock.json
-          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" dist/* "$RUNNER_TEMP"/trees/*.tar.gz "$RUNNER_TEMP/trees/trees.lock.json" \
+            --repo "$GITHUB_REPOSITORY" \
             --verify-tag --draft --title "FortressGD $GITHUB_REF_NAME" --generate-notes

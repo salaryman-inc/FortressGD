@@ -1,14 +1,15 @@
 # Releasing and verifying a release
 
-A FortressGD release publishes three things, all from `.github/workflows/release.yml` on a `v*` tag (DESIGN.md §18.4):
+A FortressGD release publishes four things, all from `.github/workflows/release.yml` on a `v*` tag (DESIGN.md §18.4):
 
 - **Build images** on GHCR: `ghcr.io/salaryman-inc/fortressgd-build`, one per supported Godot tag and platform, tagged `<version>-godot<tag>-<platform>` (for example `0.3.0-godot4.7.2-linux`). Each holds a Godot tree compiled against a placeholder, so `templates build` only recompiles the project's generated file and relinks. An image holds no secret and no key.
 - **The CLI's wheel and sdist.** Both carry `fortressgd/images.lock.json`, which pins each build image by `@sha256:` digest. `templates build` pulls the pinned digest and nothing else, unless you pass `--image` yourself.
 - **`images.lock.json`**, also as a release asset. The `build-templates` GitHub Action fetches it when it runs at a release tag, because a git checkout of the tag cannot contain digests that only exist after the tag is built.
+- **macOS build trees**, as release assets: `godot<tag>-macos-<arch>-<inputs>.tar.gz` per supported tag and arch, and `trees.lock.json`, which lists their SHA-256s.
 
-The workflow attests provenance for every image, the wheel, the sdist and the lock with `actions/attest-build-provenance`.
+The workflow attests provenance for every image, the wheel, the sdist, both locks and the tree archives with `actions/attest-build-provenance`.
 
-There are no macOS build images: Apple's SDK may not be redistributed, so macOS templates are built on a Mac in build trees that `templates build` compiles there once per arch (DESIGN.md §18.9). Publishing prebuilt trees is a possible follow-up.
+There are no macOS build images: Apple's SDK may not be redistributed, so macOS templates are built on a Mac. The release compiles Godot's build trees on a `macos-26` runner, with the Xcode that `python -m fortressgd.core.macos xcode-pin` names, and publishes them: they hold Godot's sources and the objects compiled from them, not the SDK. A Mac with the same Xcode and FortressGD version can import them instead of compiling for about 19 minutes; any other Mac compiles its own (DESIGN.md §18.9).
 
 ## Installing a release
 
@@ -36,6 +37,14 @@ A build image, by the digest in `images.lock.json`:
 ```bash
 gh attestation verify oci://ghcr.io/salaryman-inc/fortressgd-build@sha256:<digest> --repo salaryman-inc/FortressGD \
   --signer-workflow salaryman-inc/FortressGD/.github/workflows/release.yml --source-ref refs/tags/v0.3.0
+```
+
+The macOS build tree lock, then each archive against the SHA-256 it lists (the Action does both):
+
+```bash
+gh attestation verify trees.lock.json --repo salaryman-inc/FortressGD \
+  --signer-workflow salaryman-inc/FortressGD/.github/workflows/release.yml --source-ref refs/tags/v0.3.0
+python -m fortressgd.core.macos_trees import godot4.7.2-macos-arm64-<inputs>.tar.gz --sha256 <sha256 from the lock>
 ```
 
 To use no prebuilt toolchain at all, build with `fortressgd templates build --from-source`. It compiles all of Godot in a fresh container from the patches in the package.
@@ -99,8 +108,8 @@ Two relinks in one image avoid all of these, so that is what the check above rel
 
 1. On `main`, set the version in `fortressgd/core/version.py` and in `fortressgd/plugin/addons/fortressgd/plugin.cfg`. Merge it.
 2. Create the tag on that commit and push it: `git tag v0.3.0 && git push origin v0.3.0`. Only repository admins can create, move or delete `v*` tags (see below).
-3. The release workflow checks that the tag matches the version, then builds and pushes the four build images in parallel (about 45 minutes). Then it writes the lock, builds the wheel and sdist with the lock inside, and attests everything. Finally it creates a **draft** release with the wheel, the sdist and `images.lock.json` attached.
-4. Read the draft. Check that the job summary lists four image digests, then publish it. The `build-templates` Action can't fetch the lock from a draft, so until you publish, it builds images on the runner.
+3. The release workflow checks that the tag matches the version, then builds and pushes the four build images in parallel (about 45 minutes), and on a `macos-26` runner compiles and packs the macOS build trees (about 30 minutes). The tree job fails if the runner lacks the pinned Xcode: bump `PINNED_XCODE` in `fortressgd/core/macos.py` to one it has, on `main`, and release a new patch version. Then the workflow writes both locks, builds the wheel and sdist with `images.lock.json` inside, and attests everything. Finally it creates a **draft** release with the wheel, the sdist, `images.lock.json`, the tree archives and `trees.lock.json` attached.
+4. Read the draft. Check that the job summary lists four image digests and two tree archives, then publish it. The `build-templates` Action can't fetch the locks from a draft, so until you publish, it builds images and trees on the runner.
 
 Before the first release, the organization must allow public packages: **Settings → Packages → Package creation → Public**. Without it GHCR refuses the first push with `denied` after the layers upload. On the first release, open the `fortressgd-build` package on GHCR and set its visibility to **public**. A package that `GITHUB_TOKEN` creates starts out private, and users can't pull a private image. The images carry `org.opencontainers.image.source`, so the package is linked to this repository, and later releases push to it with `GITHUB_TOKEN`.
 

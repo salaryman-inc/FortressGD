@@ -52,6 +52,11 @@ TEMPLATE_APP = "macos_template.app"
 APP_SKELETON = Path("misc") / "dist" / TEMPLATE_APP
 # The SCons the CI and release runs use; `pip install "fortressgd[macos]"` installs it.
 SCONS_VERSION = "4.10.1"
+# The Xcode release builds and the build-templates Action select on GitHub's
+# macos-26 runners (/Applications/Xcode_<version>.app), so their toolchain, and so
+# their build tree names, match the trees a release publishes (#93). The runner's
+# default Xcode moves with each image update.
+PINNED_XCODE = "26.6"
 BUILD_TREES_DIR = "build-trees"
 TREE_READY = Path(".fortressgd") / "ready"
 # The entrypoint's SCons output, kept in the tree; a compiler message can quote the
@@ -659,9 +664,12 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     key = sub.add_parser("tree-key", help="print 12 hex naming this Mac's build trees for a Godot tag")
     key.add_argument("--godot", required=True)
+    sub.add_parser("xcode-pin", help="print the Xcode version releases build macOS trees with")
     args = parser.parse_args(argv)
     if args.command == "tree-key":
         print(tree_set_id(args.godot))
+    elif args.command == "xcode-pin":
+        print(PINNED_XCODE)
     return 0
 
 
