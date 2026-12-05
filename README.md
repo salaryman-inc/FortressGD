@@ -115,12 +115,12 @@ A debugger can still dump decrypted resources from a running client. That is acc
 - Python **3.9+**
 - Godot **4.6.2** or **4.7.2** (official editor on `PATH`, or `GODOT` / `FORTRESSGD_GODOT`)
 - Docker, for Linux and Windows template builds
-- A Mac with Xcode or its command line tools, for macOS templates (Godot 4.7.2)
+- A Mac with Xcode or its command line tools, for macOS templates
 - A 32-byte secret, 64 hex chars, **not in git** (`.fortressgd.secret` or `FORTRESSGD_SECRET`)
 
 You do not need SCons or a local Godot source tree on designer machines.
 
-Protected platforms: **Windows** and **Linux** (x86_64), and **macOS** (universal: x86_64 and Apple silicon) from Godot 4.7.2. Other Godot export presets may still run vanilla; they are not FortressGD-protected.
+Protected platforms: **Windows** and **Linux** (x86_64), and **macOS** (universal: x86_64 and Apple silicon). Other Godot export presets may still run vanilla; they are not FortressGD-protected.
 
 ---
 
@@ -340,7 +340,7 @@ A warm build (image already pulled) takes about 9 minutes per Linux template on 
 
 ### macOS
 
-Apple's SDK may not be put in a build image, so macOS templates are built on a Mac, with Xcode or its command line tools (Godot 4.7.2 and later):
+Apple's SDK may not be put in a build image, so macOS templates are built on a Mac, with Xcode or its command line tools (Godot 4.6.2 and 4.7.2):
 
 ```bash
 pip install "fortressgd[macos]"        # the SCons Godot's release uses
