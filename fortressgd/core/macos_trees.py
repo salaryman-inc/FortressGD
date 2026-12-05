@@ -149,11 +149,37 @@ def local_tree_names(tag: str, environ: dict[str, str] | None = None, patches_di
     }
 
 
+_MAX_LINK_DEPTH = 40
+
+
+def _resolve_in_archive(parts: Sequence[str], links: dict[PurePosixPath, str], depth: int = 0) -> list[str]:
+    """Resolve a path inside the archive as the file system would once unpacked,
+    following the archive's own symlinks. Raises when it leaves the top entry."""
+    if depth > _MAX_LINK_DEPTH:
+        raise ValueError("too many levels of symlinks")
+    out: list[str] = []
+    for part in parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if len(out) <= 1:
+                raise ValueError("leaves the build tree")
+            out.pop()
+            continue
+        out.append(part)
+        target = links.get(PurePosixPath(*out))
+        if target is not None:
+            if target.startswith("/"):
+                raise ValueError("absolute symlink")
+            out = _resolve_in_archive(out[:-1] + list(PurePosixPath(target).parts), links, depth + 1)
+    return out
+
+
 def _check_members(members: Sequence[tarfile.TarInfo], top: str) -> None:
     """Refuse anything but files, directories and symlinks under `top`, any entry
-    below a symlink, and any symlink whose target, read as text, leaves `top` or
-    passes through another symlink: so no chain of links can point outside."""
-    links = {PurePosixPath(m.name) for m in members if m.issym()}
+    below a symlink, and any symlink that, followed through the archive's other
+    symlinks as the file system would, leaves `top` (or loops)."""
+    links = {PurePosixPath(m.name): m.linkname for m in members if m.issym()}
     for member in members:
         rel = PurePosixPath(member.name)
         if rel.is_absolute() or ".." in rel.parts or not rel.parts or rel.parts[0] != top:
@@ -162,24 +188,14 @@ def _check_members(members: Sequence[tarfile.TarInfo], top: str) -> None:
             raise ToolError("unexpected entry type in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
         if any(parent in links for parent in rel.parents):
             raise ToolError("entry below a symlink in build tree archive: {0}".format(member.name), NEXT_TEMPLATES)
-        if not member.issym():
-            continue
-        target = PurePosixPath(member.linkname)
-        if target.is_absolute():
-            raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
-        parts = list(rel.parts[:-1])
-        steps = [s for s in target.parts if s != "."]
-        for i, part in enumerate(steps):
-            if part == "..":
-                if len(parts) <= 1:
-                    raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
-                parts.pop()
-                continue
-            parts.append(part)
-            # Only the last step may name a link (checked on its own); a link
-            # passed through could point anywhere.
-            if i < len(steps) - 1 and PurePosixPath(*parts) in links:
-                raise ToolError("symlink through another symlink: {0}".format(member.name), NEXT_TEMPLATES)
+        if member.issym():
+            try:
+                resolved = _resolve_in_archive(list(rel.parts), links)
+            except ValueError as exc:
+                raise ToolError("symlink leaving the build tree ({0}): {1}".format(exc, member.name),
+                                NEXT_TEMPLATES) from exc
+            if not resolved or resolved[0] != top:
+                raise ToolError("symlink leaving the build tree: {0}".format(member.name), NEXT_TEMPLATES)
 
 
 def import_tree(

@@ -42,6 +42,12 @@ def _make_tree(base: Path, name: str = NAME, inputs: str = INPUTS) -> Path:
     os.utime(tree / "core" / "object.o", (1_700_000_000, 1_700_000_000))
     (tree / "thirdparty").mkdir()
     (tree / "thirdparty" / "link").symlink_to("../core/object.o")
+    # A framework's layout: links through links that stay inside (MoltenVK has one).
+    fw = tree / "deps" / "L.framework"
+    (fw / "Versions" / "A" / "Resources").mkdir(parents=True)
+    (fw / "Versions" / "A" / "Resources" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+    (fw / "Versions" / "Current").symlink_to("A")
+    (fw / "Resources").symlink_to("Versions/Current/Resources")
     (tree / TREE_READY).parent.mkdir(parents=True, exist_ok=True)
     (tree / TREE_READY).write_text(json.dumps({"inputs": inputs}) + "\n", encoding="utf-8")
     return tree
@@ -72,6 +78,7 @@ class TreeArchiveTests(unittest.TestCase):
         self.assertTrue(os.access(tree / "bin" / "tool.sh", os.X_OK))
         self.assertEqual(int((tree / "core" / "object.o").stat().st_mtime), 1_700_000_000)
         self.assertEqual(os.readlink(tree / "thirdparty" / "link"), "../core/object.o")
+        self.assertEqual((tree / "deps/L.framework/Resources/Info.plist").read_text(encoding="utf-8"), "<plist/>")
         # Nothing is left beside the tree but its lock.
         self.assertEqual(sorted(p.name for p in tree.parent.iterdir()), [NAME, NAME + ".lock"])
         # A second import finds it ready.
@@ -166,6 +173,8 @@ class TreeArchiveTests(unittest.TestCase):
             # Each link stays in the tree as text; together they leave it.
             lambda tf: (link(tf, NAME + "/y", "."), link(tf, NAME + "/x", "y/y/y/../../../escape")),
             lambda tf: (link(tf, NAME + "/d", "."), file(tf, NAME + "/d/f")),
+            lambda tf: (link(tf, NAME + "/a", "b"), link(tf, NAME + "/b", "a")),
+            lambda tf: (link(tf, NAME + "/d/c", ".."), link(tf, NAME + "/e", "d/c/../../escape")),
             lambda tf: (file(tf, NAME + "/f"), tf.addfile(_hardlink(NAME + "/h", NAME + "/f"))),
         ]
         for add in cases:
