@@ -972,12 +972,14 @@ jobs:
       # A throwaway self-signed code signing identity in a keychain of its own, so
       # the identity path (hardened runtime, entitlements, a signed image) runs
       # for real. Notarization needs an Apple account; tests cover it with fakes.
+      # Its name ends up in the executable's signature, so it must not name
+      # FortressGD: verify would rightly flag it.
       - name: Make a code signing identity
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           openssl req -x509 -newkey rsa:2048 -nodes -days 2 -keyout sign.key -out sign.crt \
-            -subj "/CN=FortressGD e2e signing" \
+            -subj "/CN=Example Games e2e signing" \
             -addext "basicConstraints=critical,CA:false" \
             -addext "keyUsage=critical,digitalSignature" \
             -addext "extendedKeyUsage=critical,codeSigning"
@@ -1037,7 +1039,7 @@ jobs:
           echo "Unsigned .pkg: checked" | tee -a "$GITHUB_STEP_SUMMARY"
 
           # A real identity: hardened runtime, the preset's entitlements, a signed image.
-          identity="FortressGD e2e signing"
+          identity="Example Games e2e signing"
           fortressgd package --preset macOS --out build/Game-signed.dmg --identity "$identity" 2>&1 | tee "$RUNNER_TEMP/id.log"
           grep -q "signed with $identity" "$RUNNER_TEMP/id.log"
           codesign --verify build/Game-signed.dmg
