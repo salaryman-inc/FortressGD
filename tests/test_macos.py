@@ -11,6 +11,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -414,10 +415,8 @@ class MacTemplatePlumbingTests(unittest.TestCase):
                 self.assertIn("vulkan=yes", flags)
                 self.assertTrue(any(f.startswith("vulkan_sdk_path=") for f in flags), flags)
                 for flag in flags:
-                    value = flag.split("=", 1)[-1]
-                    for part in value.split(","):
-                        part = part[2:] if part.startswith(("-I", "-L")) else part
-                        self.assertFalse(part.startswith("/"), flag)
+                    # A path after "=", ",", or a -I, -L, -F or -isystem prefix.
+                    self.assertIsNone(re.search(r"(^|[=,]|-I|-L|-F|-isystem)/", flag), flag)
                 self.assertNotIn(tmp, proc.stdout)
 
     def _build(self, platforms: list[str], **kw) -> None:
@@ -759,7 +758,7 @@ class MacExportTests(MacProjectMixin, unittest.TestCase):
             )
             proc = self._export(root, PYTHONPATH=str(hook) + os.pathsep + base_pythonpath())
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            self.assertIn("macOS exports are protected from Godot 4.7.2", proc.stderr)
+            self.assertIn("macOS exports are supported for Godot 4.7.2 only; this project uses 4.6.2", proc.stderr)
 
     def test_an_export_that_is_not_an_app_fails_cleanly(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

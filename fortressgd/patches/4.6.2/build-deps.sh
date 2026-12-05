@@ -48,6 +48,16 @@ if [ "$platform" = "macos" ]; then
     # a relative path. Its include path for AccessKit does not (SCons reads it
     # relative to each SCsub's folder), so the same folder also goes in as -I.
     flags="accesskit_sdk_path=bin/build_deps/accesskit-c-0.21.2 ccflags=-Ibin/build_deps/accesskit-c-0.21.2/include"
+    # The tree keeps (and a release publishes) whatever is left here: only the
+    # macOS static libraries are linked.
+    rm -rf "$deps/accesskit_c.zip" "$deps/accesskit-c-0.21.2/lib/android" "$deps/accesskit-c-0.21.2/lib/linux" \
+        "$deps/accesskit-c-0.21.2/lib/windows" "$deps/accesskit-c-0.21.2/lib/macos/arm64/shared" \
+        "$deps/accesskit-c-0.21.2/lib/macos/x86_64/shared"
+    for arch in arm64 x86_64; do
+        if [ -n "${FGD_ARCH:-}" ] && [ "$arch" != "$FGD_ARCH" ]; then
+            rm -rf "$deps/accesskit-c-0.21.2/lib/macos/$arch"
+        fi
+    done
 else
     flags="accesskit_sdk_path=$deps/accesskit-c-0.21.2/"
 fi
@@ -64,21 +74,29 @@ elif [ "$platform" = "macos" ]; then
     # ANGLE chromium/7219, the godot-angle-static release the official 4.6.2
     # macOS build links (its binary holds about half of the strings only 7219's
     # libANGLE has and almost none of those only 6601.2's has; 6601.2 is what
-    # 4.6.2's Windows CI fetches). One static library set per arch, in one folder.
-    fetch "https://github.com/godotengine/godot-angle-static/releases/download/chromium%2F7219/godot-angle-static-arm64-macos-release.zip" \
-        sha256:9d85adda5a7459e3ae30d6c33c56beac091908f156034af63845efe005f06012 "$deps/angle-arm64.zip"
-    fetch "https://github.com/godotengine/godot-angle-static/releases/download/chromium%2F7219/godot-angle-static-x86_64-macos-release.zip" \
-        sha256:62ff8f380e687b9f798edbb01edc03d39d78a710b8d16ed9c96a77d6532ecc48 "$deps/angle-x86_64.zip"
-    unzip -oq "$deps/angle-arm64.zip" -d "$deps/angle"
-    unzip -oq "$deps/angle-x86_64.zip" -d "$deps/angle"
-    rm -f "$deps/angle-arm64.zip" "$deps/angle-x86_64.zip"
+    # 4.6.2's Windows CI fetches). The build's arch (FGD_ARCH, one per build
+    # tree), or both when it is not set, unpacked into one folder.
+    for arch in arm64 x86_64; do
+        if [ -n "${FGD_ARCH:-}" ] && [ "$arch" != "$FGD_ARCH" ]; then
+            continue
+        fi
+        case "$arch" in
+            arm64) sha256=9d85adda5a7459e3ae30d6c33c56beac091908f156034af63845efe005f06012 ;;
+            x86_64) sha256=62ff8f380e687b9f798edbb01edc03d39d78a710b8d16ed9c96a77d6532ecc48 ;;
+        esac
+        fetch "https://github.com/godotengine/godot-angle-static/releases/download/chromium%2F7219/godot-angle-static-$arch-macos-release.zip" \
+            "sha256:$sha256" "$deps/angle-$arch.zip"
+        unzip -oq "$deps/angle-$arch.zip" -d "$deps/angle"
+        rm -f "$deps/angle-$arch.zip"
+    done
     # MoltenVK 1.2.9: the version string in the official
     # Godot_v4.6.2-stable_macos.universal binary. It targets macOS 10.15, below
-    # Godot's arm64 minimum of 11.0. Only its static library is linked.
+    # Godot's arm64 minimum of 11.0. Only its static library is linked, so only
+    # that is unpacked.
     fetch "https://github.com/KhronosGroup/MoltenVK/releases/download/v1.2.9/MoltenVK-macos.tar" \
         sha256:93369586b116bc027ef7121fd713ff32fcd856febcb4622b6ba527edcadd68ea "$deps/MoltenVK-macos.tar"
     mkdir -p "$deps/moltenvk"
-    tar -C "$deps/moltenvk" -xf "$deps/MoltenVK-macos.tar"
+    tar -C "$deps/moltenvk" -xf "$deps/MoltenVK-macos.tar" MoltenVK/MoltenVK/static
     rm -f "$deps/MoltenVK-macos.tar"
     flags="$flags angle_libs=bin/build_deps/angle vulkan=yes vulkan_sdk_path=bin/build_deps/moltenvk/MoltenVK/MoltenVK/static/MoltenVK.xcframework"
 fi
