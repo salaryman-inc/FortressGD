@@ -29,6 +29,8 @@ on:
       - "fortressgd/core/templates.py"
       - "fortressgd/core/macos.py"
       - "fortressgd/core/macos_bundle.py"
+      - "fortressgd/core/macos_trees.py"
+      - "fortressgd/release.py"
       - "fortressgd/core/verify.py"
       - "fortressgd/plugin/**"
       - "fortressgd/cli/**"
@@ -678,6 +680,13 @@ jobs:
           godot: ${{ matrix.godot }}
           dialect: "true"
       - run: python -m pip install ".[macos]"
+      # The Xcode releases build the published trees with (#93).
+      - name: Select the pinned Xcode
+        run: |
+          set -euo pipefail
+          v="$(python -m fortressgd.core.macos xcode-pin)"
+          d="/Applications/Xcode_${v}.app/Contents/Developer"
+          if [ -d "$d" ]; then echo "DEVELOPER_DIR=$d" >> "$GITHUB_ENV"; else echo "::warning::Xcode $v is not on this runner"; fi
       - name: Toolchain
         working-directory: ${{ env.PROJ }}
         run: |
@@ -770,6 +779,41 @@ jobs:
           python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" "$HOME/.cache/fortressgd/build-trees"
           python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" --secret-file "$RUNNER_TEMP/second.secret" \
             "$HOME/.cache/fortressgd/build-trees"
+
+      # Published build trees (#93): pack the trees as a release does, then, in an
+      # empty cache, fetch them the way the build-templates Action does and relink.
+      # The relink compiles only the project's generated file and gives the same
+      # template as the trees it was packed from.
+      - name: Pack, lock and import the build trees; the relink must not change
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/trees"
+          start=$(date +%s)
+          python -m fortressgd.release macos-trees --godot "${{ matrix.godot }}" --out "$dist"
+          python -m fortressgd.release write-trees-lock --commit "$GITHUB_SHA" --out "$dist/trees.lock.json" "$dist"/*.trees.json
+          packed=$(( $(date +%s) - start ))
+          ls -l "$dist" | tee -a "$GITHUB_STEP_SUMMARY"
+          mv "$HOME/.cache/fortressgd" "$RUNNER_TEMP/old-cache"
+          start=$(date +%s)
+          python -m fortressgd.core.macos_trees wanted --lock "$dist/trees.lock.json" --godot "${{ matrix.godot }}" > "$RUNNER_TEMP/wanted"
+          [ "$(wc -l < "$RUNNER_TEMP/wanted")" -eq 2 ] || { cat "$RUNNER_TEMP/wanted"; echo "expected both arches' trees to be wanted"; exit 1; }
+          while read -r asset sha; do
+            python -m fortressgd.core.macos_trees import "$dist/$asset" --sha256 "$sha" < /dev/null
+          done < "$RUNNER_TEMP/wanted"
+          imported=$(( $(date +%s) - start ))
+          [ -z "$(python -m fortressgd.core.macos_trees wanted --lock "$dist/trees.lock.json" --godot "${{ matrix.godot }}")" ]
+          start=$(date +%s)
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos 2>&1 | tee "$RUNNER_TEMP/imported.log"
+          relinked=$(( $(date +%s) - start ))
+          # Only the generated file, once per arch: an imported tree whose mtimes or
+          # paths SCons distrusts would recompile Godot and still give the same zip.
+          compiled="$(grep -c 'Compiling' "$RUNNER_TEMP/imported.log" || true)"
+          [ "$compiled" -le 2 ] || { echo "the relink in imported trees compiled $compiled files"; exit 1; }
+          cache="$HOME/.cache/fortressgd/templates"
+          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
+          echo "Godot ${{ matrix.godot }} macOS: packing the trees took ${packed}s, importing them ${imported}s, and a relink in them ${relinked}s; the template is unchanged" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The macOS preset exported on Linux by the shared editor: Godot's macOS
   # exporter puts the dialect pack in the app, FortressGD checks and verifies it.
