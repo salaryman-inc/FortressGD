@@ -30,6 +30,13 @@ Assume every value in a shipped binary is public. Someone who extracts one build
 
 Protection that must survive a determined attacker comes from that last list, not from the encryption. The pack dialect, the opcode map and nameless bytecode only defeat tools that don't know FortressGD: nameless bytecode moves identifier names into an `FGDN` block the engine reads, so a FortressGD-aware decompiler gets every name back. Only the mangler removes names. Encrypted string literals (`encrypt_strings`, #19) are the same kind of protection: the string key ships in the template like the pack key, so whoever extracts one build's string key reads that build's literals, and the game holds them decrypted in memory once a script has loaded. They keep literals from stock decompilers and from someone who holds only the pack key.
 
+## Build machines
+
+The machine that builds templates or exports holds the secret and is trusted, as are the tools it runs. Two things are specific to macOS templates, which are built natively on a Mac (`DESIGN.md` §18.9):
+
+- The native build passes only an allowlist of environment variables (`PATH`, `HOME`, `TMPDIR`, locale, Xcode and proxy settings) to the entrypoint, SCons and Godot's dependency scripts. The project secret and any variable Godot's own build reads, such as `SCRIPT_AES256_ENCRYPTION_KEY`, never reach them.
+- The build trees are compiled code that every macOS template is linked against, kept in the cache. The `build-templates` Action restores them from the repository's Actions cache; anyone who can write that cache can plant code in every later macOS template. Set the Action's `cache_build_trees: "false"` if that is not acceptable, and the trees are compiled on every run.
+
 ## Consequence
 
 FortressGD is a release toolchain. Treat “stock tools fail on this build” as success. Treat “nobody can ever extract assets” as out of scope. Do not add features that only address the second sentence.

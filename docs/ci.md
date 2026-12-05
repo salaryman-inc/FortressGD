@@ -25,6 +25,10 @@ Cache key: `fgd-templates-{godot}-{patchset}-{secret_hash}-g{generator}-{platfor
 
 Set `key_epoch` to the project's `[production].key_epoch` (default `"0"`). The Action builds templates for that pack key, masks it in logs, and scans outputs for it.
 
+With `platforms: "macos"` the action must run on a macOS runner (`runs-on: macos-26`) and builds natively, without Docker (DESIGN.md §18.9). It installs SCons 4.10.1 in a venv, and restores and saves `~/.cache/fortressgd/build-trees` under `fgd-macos-trees-{godot}-{tree_key}`, where `tree_key` (`python -m fortressgd.core.macos tree-key --godot X`) covers both arches' tree inputs, Xcode's SDK and clang included. A cold run compiles both arches in about 19 minutes; later runs relink in about 35 seconds. The final scan covers the trees too, but it looks for the secret and derived keys, not for generated code; `templates build` itself checks that each relink left none in the trees (DESIGN.md §18.9). Build Linux and Windows templates in another job, on Linux, and hand the macOS template to a Linux export job as an artifact: an Actions cache saved on macOS does not restore on Linux.
+
+The trees are compiled code every later macOS template links against, restored from the repository's Actions cache. Whoever can write that cache can plant objects in them. If that matters for your repository, set `cache_build_trees: "false"` and the action compiles them on every run.
+
 Set `sign_packs: "true"` when the project has `[production].sign_packs = true`. The Action then builds the `-sig` template variant, which refuses unsigned or tampered packs, and appends `-sig` to the cache key.
 
 The secret is an Actions secret that only the host-side `fortressgd` process reads. It never enters the Docker build container: the container gets `fortressgd_gen.cpp` (the encoded pack key and public values, DESIGN.md §18.3) and the public `secret_hash`.
@@ -72,6 +76,8 @@ Measured on GitHub-hosted `ubuntu-latest` runners by the e2e workflow (Godot 4.6
 | Linux template from source (`dialect = false` or `--from-source`) | about 18–25 min |
 | Windows template from source | about 30–40 min |
 | Shared export editor (`--editor`), from source, once per Godot tag | about 35 min |
+| macOS template, cold: both build trees compiled, then the relink, on a `macos-26` runner (e2e run 47368933465) | 1115 s (about 9 min per arch) |
+| Warm macOS template: both arches relinked in their trees, lipo, sign, zip (e2e run 47368933465) | 33–34 s |
 
 A full-LTO relink reoptimizes the whole program, so it gains little from more cores (252 s on 4 local cores, about 165 s on 16). If hosted-runner times go over 600 s, DESIGN.md §18.4 switches templates to ThinLTO with a link cache.
 
@@ -200,6 +206,7 @@ The shader minifier exists twice the same way (`fortressgd/core/shader_minify.py
    On Godot 4.6.2 it relinks the first project's template again in that image and fails unless `cmp` finds it identical to the first (#25, DESIGN.md §14).
 9. runs the pinned GDRE Tools and GodotPCKExplorer (above) against the derived-key, dialect, nameless and `encrypt_strings` packs, with a vanilla export by the official editor (`--export-pack`) as the positive control.
 10. bundles those packs, the protected Windows build and the sample project into `canary-inputs-<godot>` for the [unpacker canary](#unpacker-canary).
+11. on Godot 4.7.2, builds the macOS template on a `macos-26` runner (DESIGN.md §18.9): it compiles the x86_64 and arm64 build trees, relinks, checks the universal binary's slices, relinks the same project again and fails unless `cmp` finds the zip identical, relinks a second project, and scans the trees with `leakscan` for both secrets. A Linux job exports the `macOS` preset with the shared editor (dialect on), verifies the app, checks its pack is not stock GDPC, and runs GDRE Tools against it. A macOS job then runs the app's arm64 slice and, under Rosetta, its x86_64 slice, and checks that the app refuses the 4.6.2 project's dialect pack put in place of its own.
 
 `.github/workflows/canary.yml` runs weekly and on demand: the latest release of each unpacker against the newest e2e run's packs, with the issue rules above.
 

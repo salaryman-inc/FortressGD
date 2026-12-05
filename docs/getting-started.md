@@ -77,6 +77,8 @@ fortressgd templates build --godot 4.6.2 --platform linux
 fortressgd export --preset Linux
 ```
 
+For a macOS preset (Godot 4.7.2), build the template on a Mac with Xcode: `pip install "fortressgd[macos]"`, then `fortressgd templates build --godot 4.7.2 --platform macos`. Export the preset to a `.zip` or `.app` with Architecture set to `universal` and Import ETC2 ASTC on in the project's VRAM compression settings, on any machine that has the template in its cache. See the README's macOS section.
+
 That builds `template_release` in Docker (see `docs/ci.md`) and runs one official Godot export with `GODOT_SCRIPT_ENCRYPTION_KEY` set to FGD-KDF-1(secret, salt) for that process only. If the preset's Encryption Include Filters is empty, `export` sets it to `*` for that run, because Godot otherwise encrypts only the file list and none of the file contents. Missing templates print the exact `fortressgd templates build …` command to run.
 
 Set `[production].dialect = false` to stay on that Phase 2 path.

@@ -855,7 +855,15 @@ static func refuse_export_artifact(export_path: String) -> PackedStringArray:
 	var paths := PackedStringArray()
 	paths.append(export_path)
 	var lower := export_path.to_lower()
-	if not (lower.ends_with(".pck") or lower.ends_with(".zip")):
+	if lower.ends_with(".app"):
+		# A macOS app is a folder; its pack is what the aborted run must not ship,
+		# and fortressgd export fails on an app without one.
+		var resources := export_path.path_join("Contents").path_join("Resources")
+		if DirAccess.dir_exists_absolute(resources):
+			for f in DirAccess.get_files_at(resources):
+				if f.to_lower().ends_with(".pck"):
+					paths.append(resources.path_join(f))
+	elif not (lower.ends_with(".pck") or lower.ends_with(".zip")):
 		paths.append(export_path.get_basename() + ".pck")
 	for p in paths:
 		if p != "" and FileAccess.file_exists(p):

@@ -1,6 +1,7 @@
 name: End-to-end
 
-# Builds real templates in Docker, exports the sample project with the official
+# Builds real templates in Docker (and the macOS template on a macOS runner),
+# exports the sample project with the official
 # editor and the shared FortressGD editor (dialect, nameless bytecode and
 # encrypted string literals),
 # verifies the artifacts, runs the exported games, and runs the pinned unpackers
@@ -26,6 +27,13 @@ on:
       - "fortressgd/core/gdc.py"
       - "fortressgd/core/pack_dialect.py"
       - "fortressgd/core/templates.py"
+      - "fortressgd/core/macos.py"
+      - "fortressgd/core/macos_bundle.py"
+      - "fortressgd/core/verify.py"
+      - "fortressgd/plugin/**"
+      - "fortressgd/cli/**"
+      - "fortressgd/core/leakscan.py"
+      - "actions/build-templates/**"
       - "testdata/**"
       - "tests/cross_build.py"
       - "tests/pe_timestamp.py"
@@ -646,6 +654,294 @@ jobs:
           out="$(cd build/linux && timeout 120 ./game.x86_64 --headless --quit-after 30 2>&1 || true)"
           printf '%s\n' "$out"
           printf '%s\n' "$out" | grep -q "FortressGD sample project"
+
+  # macOS templates are compiled on a Mac (DESIGN.md §18.9): the first build
+  # compiles a build tree per arch, later ones relink in them. Apple's SDK cannot
+  # go in a build image, so this job runs on a macOS runner without Docker.
+  macos-template:
+    name: Build the macOS template (Godot ${{ matrix.godot }})
+    needs: prepare
+    runs-on: macos-26
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.7.2"]
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e-project
+        with:
+          godot: ${{ matrix.godot }}
+          dialect: "true"
+      - run: python -m pip install ".[macos]"
+      - name: Toolchain
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          {
+            echo '```'
+            sw_vers
+            xcodebuild -version
+            echo "cpus $(sysctl -n hw.ncpu), memory $(( $(sysctl -n hw.memsize) / 1073741824 )) GiB"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          python - <<'PY'
+          from fortressgd.core.macos import toolchain_status
+          print("\n".join(toolchain_status()))
+          PY
+      - name: Build the template (build trees, then relink)
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          start=$(date +%s)
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
+          secs=$(( $(date +%s) - start ))
+          echo "Godot ${{ matrix.godot }} macOS: cold template build (two build trees + relink) took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
+          du -sh "$HOME"/.cache/fortressgd/build-trees/* | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Inspect the template
+        run: |
+          set -euo pipefail
+          zip="$(find "$HOME/.cache/fortressgd/templates" -maxdepth 1 -name 'godot-${{ matrix.godot }}-template_release-macos-universal-*.zip' ! -name '*-sig.zip')"
+          [ "$(printf '%s\n' "$zip" | grep -c .)" = 1 ] || { echo "expected one macOS template, got: $zip"; exit 1; }
+          work="$RUNNER_TEMP/inspect"
+          mkdir -p "$work" && unzip -q "$zip" -d "$work"
+          bin="$work/macos_template.app/Contents/MacOS/godot_macos_release.universal"
+          {
+            echo '```'
+            basename "$zip"
+            ls -l "$zip"
+            lipo -info "$bin"
+            for arch in x86_64 arm64; do
+              echo "$arch: $(otool -arch "$arch" -l "$bin" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN_MACOSX' | grep -E 'minos|version' | head -n 1)"
+            done
+            codesign -dv "$bin" 2>&1 | grep -E '^(Identifier|Signature)'
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          lipo "$bin" -verify_arch x86_64 arm64
+      # sign_packs: the -sig variant, a relink in the same trees.
+      - name: Build the -sig template
+        working-directory: ${{ env.PROJ }}
+        run: fortressgd templates build --godot "${{ matrix.godot }}" --platform macos --require-signature
+      # tar keeps file modes, which artifacts drop. Only the templates: the build
+      # trees stay on this runner.
+      - name: Pack the built templates
+        run: tar -C "$HOME/.cache/fortressgd" -cf "$RUNNER_TEMP/built-macos.tar" templates
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-template-${{ matrix.godot }}
+          path: ${{ runner.temp }}/built-macos.tar
+          if-no-files-found: error
+          retention-days: 1
+
+      # DESIGN.md §14 and §18.9: a relink in the same build trees gives the same
+      # bytes, so anyone with the secret and the same Xcode can check a template.
+      - name: Relink the same project again; the template must not change
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          cache="$HOME/.cache/fortressgd/templates"
+          name="$(cd "$cache" && ls godot-*-macos-universal-*.zip | grep -v -- '-sig\.zip$')"
+          mv "$cache/$name" "$RUNNER_TEMP/first.zip"
+          start=$(date +%s)
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos
+          secs=$(( $(date +%s) - start ))
+          cmp "$RUNNER_TEMP/first.zip" "$cache/$name"
+          echo "Godot ${{ matrix.godot }} macOS: a warm relink of the same project took ${secs}s and gave the same template" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Warm relink of a second project's template
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          fortressgd secret generate --secret-file "$RUNNER_TEMP/second.secret"
+          start=$(date +%s)
+          fortressgd templates build --godot "${{ matrix.godot }}" --platform macos --secret-file "$RUNNER_TEMP/second.secret"
+          secs=$(( $(date +%s) - start ))
+          echo "Godot ${{ matrix.godot }} macOS: warm relink for a second project took ${secs}s" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Each relink removes the project's generated code from the trees again.
+      - name: The build trees hold no secret material
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" "$HOME/.cache/fortressgd/build-trees"
+          python -m fortressgd.core.leakscan --godot "${{ matrix.godot }}" --secret-file "$RUNNER_TEMP/second.secret" \
+            "$HOME/.cache/fortressgd/build-trees"
+
+  # The macOS preset exported on Linux by the shared editor: Godot's macOS
+  # exporter puts the dialect pack in the app, FortressGD checks and verifies it.
+  macos-export:
+    name: Export the macOS app (Godot ${{ matrix.godot }})
+    needs: [editor, macos-template]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.7.2"]
+    env:
+      PROJ: ${{ github.workspace }}/../proj
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/e2e-project
+        with:
+          godot: ${{ matrix.godot }}
+          dialect: "true"
+          templates: "*-${{ matrix.godot }}-editor"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-template-${{ matrix.godot }}
+          path: ${{ runner.temp }}/macos-template
+      - run: tar -C "$HOME/.cache/fortressgd" -xf "$RUNNER_TEMP/macos-template/built-macos.tar"
+
+      - name: Get the official Godot editor
+        id: godot
+        uses: ./.github/actions/godot-editor
+        with:
+          version: ${{ matrix.godot }}
+      - name: Export and verify
+        working-directory: ${{ env.PROJ }}
+        env:
+          FORTRESSGD_GODOT: ${{ steps.godot.outputs.path }}
+        run: |
+          set -euo pipefail
+          # Godot exports universal and arm64 macOS apps only with ETC2/ASTC textures.
+          sed -i 's|^\[rendering\]$|[rendering]\ntextures/vram_compression/import_etc2_astc=true|' project.godot
+          grep -q '^textures/vram_compression/import_etc2_astc=true$' project.godot
+          "$FORTRESSGD_GODOT" --headless --path . --import
+          fortressgd export --preset macOS
+          fortressgd verify build/macos/game.zip
+          unzip -l build/macos/game.zip
+          mkdir -p "$RUNNER_TEMP/macos-app" && cp build/macos/game.zip "$RUNNER_TEMP/macos-app/"
+          # The pack in the app is the project's dialect, not a stock GDPC pack.
+          unzip -q build/macos/game.zip -d "$RUNNER_TEMP/unzipped"
+          pck="$(find "$RUNNER_TEMP/unzipped" -path '*.app/Contents/Resources/*.pck')"
+          python3 - "$pck" <<'PY'
+          import sys
+          from fortressgd.core.pack import find_gdpc_offset
+          if find_gdpc_offset(open(sys.argv[1], "rb").read()) is not None:
+              sys.exit("error: the macOS export holds a stock GDPC pack")
+          PY
+          echo "PCK=$pck" >> "$GITHUB_ENV"
+      # sign_packs: export turns Godot's code signing off for the run and signs
+      # the pack in the app; the -sig template refuses it unsigned.
+      - name: Export and verify with sign_packs
+        working-directory: ${{ env.PROJ }}
+        run: |
+          set -euo pipefail
+          sed -i 's/^sign_packs = false/sign_packs = true/' .fortressgd.toml
+          grep -q '^sign_packs = true' .fortressgd.toml
+          out="$(fortressgd export --preset macOS 2>&1)"
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -q "without a code signature"
+          fortressgd verify build/macos/game.zip
+          cp build/macos/game.zip "$RUNNER_TEMP/macos-app/game-signed.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app-${{ matrix.godot }}
+          path: ${{ runner.temp }}/macos-app/
+          if-no-files-found: error
+          retention-days: 3
+      - name: GDRE Tools (latest) cannot recover the macOS build
+        uses: ./.github/actions/gdre-check
+        with:
+          pack: ${{ env.PCK }}
+          label: the dialect macOS build (Godot ${{ matrix.godot }})
+
+  # The exported app on a Mac: both slices run the game, and the app refuses a
+  # pack from another project.
+  macos-run:
+    name: Run the macOS app (Godot ${{ matrix.godot }})
+    needs: [macos-export, dialect]
+    runs-on: macos-26
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        godot: ["4.7.2"]
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app-${{ matrix.godot }}
+          path: ${{ runner.temp }}/macos-app
+      # The 4.6.2 project of this run has its own secret and dialect.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dialect-pack-4.6.2
+          path: ${{ runner.temp }}/other-pack
+      - name: Run the app
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          # ditto keeps what Godot's zip records (modes, the code signature).
+          ditto -x -k macos-app/game.zip app
+          app="$(find app -maxdepth 1 -name '*.app' | head -n 1)"
+          exe="$app/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")"
+          {
+            echo '```'
+            ls -l "$exe"
+            lipo -info "$exe"
+            codesign -dv "$app" 2>&1 | grep -E '^(Identifier|Signature|Format)' || true
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          if codesign --verify --deep --strict "$app"; then
+            echo "The app's ad-hoc code signature (Godot's built-in signing) verifies" | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::warning::codesign --verify failed for the exported app"
+          fi
+          run() {
+            python3 - "$@" <<'PY'
+          import subprocess, sys
+          try:
+              p = subprocess.run(sys.argv[1:], capture_output=True, text=True, timeout=120)
+              out = p.stdout + p.stderr
+          except subprocess.TimeoutExpired as e:
+              out = (e.stdout or b"").decode() + (e.stderr or b"").decode() + "\n[timed out]"
+          print(out)
+          sys.exit(0 if "FortressGD sample project" in out else 1)
+          PY
+          }
+          # Both slices must run: a runner without Rosetta fails the job.
+          arch -x86_64 /usr/bin/true || { echo "error: no Rosetta on this runner; the x86_64 slice cannot run" >&2; exit 1; }
+          run "$exe" --headless --quit-after 30
+          run arch -x86_64 "$exe" --headless --quit-after 30
+          echo "arm64 and x86_64 (Rosetta): the protected app runs" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          # sign_packs: no code signature from Godot, the template's ad-hoc one only.
+          ditto -x -k macos-app/game-signed.zip signed
+          sapp="$(find signed -maxdepth 1 -name '*.app' | head -n 1)"
+          sexe="$sapp/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$sapp/Contents/Info.plist")"
+          run "$sexe" --headless --quit-after 30
+          run arch -x86_64 "$sexe" --headless --quit-after 30
+          echo "sign_packs: the app with a signed pack runs on both slices without Godot's code signing" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "APP=$app" >> "$GITHUB_ENV"
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+      - name: The app refuses another project's pack
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          pck="$(find "$APP/Contents/Resources" -name '*.pck')"
+          cp other-pack/game.pck "$pck"
+          if python3 - "$EXE" <<'PY'
+          import subprocess, sys
+          try:
+              p = subprocess.run([sys.argv[1], "--headless", "--quit-after", "30"], capture_output=True, text=True, timeout=120)
+              out = p.stdout + p.stderr
+          except subprocess.TimeoutExpired as e:
+              out = (e.stdout or b"").decode() + (e.stderr or b"").decode()
+          print(out)
+          sys.exit(0 if "FortressGD sample project" in out else 1)
+          PY
+          then
+            echo "error: the app ran another project's pack" >&2
+            exit 1
+          fi
+          echo "The app refuses another project's dialect pack" | tee -a "$GITHUB_STEP_SUMMARY"
 
   keydot:
     name: KeyDot regression (Godot ${{ matrix.godot }})

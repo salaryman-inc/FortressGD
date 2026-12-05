@@ -92,7 +92,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Maintain a Godot fork
 - Virtualize the exe (no VMProtect-class packer)
 - Stop debugger memory dumps
-- Protect macOS / Android / iOS / Web in v1 (vanilla export only; do not claim those are protected)
+- Protect Android / iOS / Web (vanilla export only; do not claim those are protected)
 - Replace a server for secrets or anti-cheat
 
 A debugger can still dump decrypted resources from a running client. That is accepted and written down in [`THREAT_MODEL.md`](THREAT_MODEL.md).
@@ -114,12 +114,13 @@ A debugger can still dump decrypted resources from a running client. That is acc
 
 - Python **3.9+**
 - Godot **4.6.2** or **4.7.2** (official editor on `PATH`, or `GODOT` / `FORTRESSGD_GODOT`)
-- Docker, for template builds
+- Docker, for Linux and Windows template builds
+- A Mac with Xcode or its command line tools, for macOS templates (Godot 4.7.2)
 - A 32-byte secret, 64 hex chars, **not in git** (`.fortressgd.secret` or `FORTRESSGD_SECRET`)
 
 You do not need SCons or a local Godot source tree on designer machines.
 
-Protected platforms in v1: **Windows** and **Linux** (x86_64). Other Godot export presets may still run vanilla; they are not FortressGD-protected.
+Protected platforms: **Windows** and **Linux** (x86_64), and **macOS** (universal: x86_64 and Apple silicon) from Godot 4.7.2. Other Godot export presets may still run vanilla; they are not FortressGD-protected.
 
 ---
 
@@ -337,6 +338,21 @@ A warm build (image already pulled) takes about 9 minutes per Linux template on 
 - `templates build --image REF` relinks in an image you name, one platform at a time.
 - Templates with `dialect = false` and the shared export editor (`--editor`, about 35 minutes, once per Godot tag and machine or CI cache) are still compiled from source; they do not have build images yet.
 
+### macOS
+
+Apple's SDK may not be put in a build image, so macOS templates are built on a Mac, with Xcode or its command line tools (Godot 4.7.2 and later):
+
+```bash
+pip install "fortressgd[macos]"        # the SCons Godot's release uses
+fortressgd templates build --godot 4.7.2 --platform macos
+```
+
+- The first build compiles Godot once per arch (x86_64 and arm64, about 19 minutes for both on a GitHub-hosted runner) into build trees under the cache directory. Later builds, for any project, recompile one file and relink in them, in about 35 seconds for both arches. A new Xcode or FortressGD release gets new trees.
+- The template is one universal binary, packaged as Godot's `macos.zip`. Players need macOS 10.13 (Intel) or 11 (Apple silicon), as for stock Godot 4.7.
+- `templates build` without `--platform` skips `macos` on another host, with a note.
+- Export the macOS preset on any machine: `fortressgd export --preset macOS`. Set its export path to a `.zip` or `.app` (make a `.dmg` or `.pkg` from the checked app afterwards), and Binary Format → Architecture to `universal`, and turn on Project Settings → Rendering → Textures → VRAM Compression → Import ETC2 ASTC, which Godot needs for a universal export. `export` and `verify` check the pack inside the app and scan its executable.
+- With `sign_packs`, `export` writes the pack signature after Godot has built the app, so it turns Godot's code signing off for that run and warns. Sign the app afterwards with `codesign` or `rcodesign`, as notarization needs anyway.
+
 ---
 
 ## Configuration
@@ -412,10 +428,10 @@ Secret sources, in order: `--secret-file` (default `.fortressgd.secret`), then `
 fortressgd init
 fortressgd doctor [--godot X.Y.Z]
 fortressgd secret generate | fortressgd secret status
-fortressgd templates build [--godot X.Y.Z] [--platform windows|linux]
+fortressgd templates build [--godot X.Y.Z] [--platform windows|linux|macos]
 fortressgd templates list
 fortressgd export --preset NAME
-fortressgd verify PATH.pck|PATH.exe [--executable PATH] [--map FILE]
+fortressgd verify PATH.pck|PATH.exe|PATH.zip|PATH.app [--executable PATH] [--map FILE]
 fortressgd mangle-report [--json] [--all]
 ```
 
@@ -502,6 +518,8 @@ Build templates once per `(godot version, patchset, secret hash, platform)` and 
   env:
     FORTRESSGD_SECRET: ${{ secrets.FORTRESSGD_SECRET }}
 ```
+
+For a macOS template, run the action on a macOS runner (`runs-on: macos-26`) with `platforms: "macos"`. It installs SCons in a venv and caches the build trees (about 1.4 GB per arch), keyed by the Xcode and FortressGD inputs, so only the first run compiles Godot. Anyone who can write your repository's Actions cache could plant code in those trees; pass `cache_build_trees: "false"` to compile them on every run instead. The template cache saved on macOS does not restore on Linux: to export on a Linux runner, upload `~/.cache/fortressgd/templates` as an artifact (it holds no secret) and unpack it there.
 
 Cache key: `fgd-templates-{godot}-{patchset}-{secret_hash}-g{generator}-{platforms}-e{key_epoch}[-sig]`. Pass `key_epoch` to the Action when the project sets `[production].key_epoch`. At a release tag, the Action downloads the release's `images.lock.json`, checks its provenance with `gh attestation verify` and relinks in the pinned build images. The secret never enters the build container: `templates build` writes `fortressgd_gen.cpp` (the encoded pack key and public values) on the host and passes only that file and the public `secret_hash` to Docker.
 
