@@ -9,7 +9,7 @@ from pathlib import Path
 
 from fortressgd.core.config import key_epoch, load_path
 from fortressgd.core.errors import NEXT_HELP, NEXT_SECRET, ToolError, UserError, VerifyError
-from fortressgd.core.export import export_preset
+from fortressgd.core.export import export_preset, find_godot_bin
 from fortressgd.core.project import (
     CONFIG_NAME,
     doctor_project,
@@ -194,7 +194,27 @@ def cmd_mangle_report(args: argparse.Namespace) -> int:
     cfg = _load_cwd_config()
     production = (cfg or {}).get("production") or {}
     mangle_on = bool(production.get("mangle_scripts", False))
-    report = analyze_project(root, rewrite_scenes=bool(production.get("rewrite_scenes", False)))
+    # #85: a project with GDExtensions has its extensions' names listed by a Godot
+    # editor (GODOT, FORTRESSGD_GODOT or godot on PATH), as export lists them.
+    from fortressgd.core.gdextension_names import ExtensionNames, collect_extension_names, project_extensions
+
+    extensions = project_extensions(root)
+    found = ExtensionNames()
+    if extensions:
+        try:
+            binary = find_godot_bin(os.environ)
+        except UserError:
+            found = ExtensionNames(
+                failed={rel: "no Godot editor found; set GODOT or FORTRESSGD_GODOT" for rel in extensions}
+            )
+        else:
+            found = collect_extension_names(root, binary, os.environ, extensions)
+    report = analyze_project(
+        root,
+        rewrite_scenes=bool(production.get("rewrite_scenes", False)),
+        extension_names=found.names,
+        extensions_failed=found.failed,
+    )
     if args.json:
         sys.stdout.write(report.to_json())
     else:

@@ -477,14 +477,52 @@ class ExportTests(unittest.TestCase):
             self.assertEqual(seen, {}, "Godot must not run")
             self.assertEqual(self._snapshot(root), before)
 
-    def test_a_gdextension_is_warned_about(self) -> None:
+    def test_gdextension_names_are_kept(self) -> None:
+        # #85: the editor lists the names the extension registers (the stub plays
+        # gdextension_names.gd) and the export keeps them; no warning.
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp)
             (root / "bin").mkdir()
             (root / "bin" / "terrain.gdextension").write_text("[configuration]\n", encoding="utf-8")
-            proc, _seen = self._export(root)
+            log = Path(tmp) / "collector.json"
+            proc, _seen = self._export(
+                root,
+                FGD_STUB_GDEXT_NAMES=json.dumps({"strike": ["Terrain"], "Terrain": ["Terrain"]}),
+                FGD_STUB_GDEXT_LOG=str(log),
+            )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-            self.assertIn("GDExtension classes are not in the mangler's reserved engine names (bin/terrain.gdextension)", proc.stdout + proc.stderr)
+            self.assertNotIn("GDExtension", proc.stdout + proc.stderr)
+            mapping = self._map(root)
+            self.assertNotIn("strike", mapping)
+            self.assertIn("move_speed", mapping)
+            collector = json.loads(log.read_text(encoding="utf-8"))
+            self.assertIn("--script", collector["argv"])
+            self.assertEqual(collector["argv"][-1], "res://bin/terrain.gdextension")
+            for name in ("FORTRESSGD_SECRET", "GODOT_SCRIPT_ENCRYPTION_KEY", "FORTRESSGD_PACK_PARAMS"):
+                self.assertNotIn(name, collector["env"])
+            # The summary counts what mangle-report counts with the same names.
+            report = analyze_project(root, rewrite_scenes=True, extension_names=["strike", "Terrain"])
+            self.assertIn("{0} stay readable".format(len(report.kept)), proc.stdout)
+            self.assertIn("strike", report.kept)
+
+    def test_a_gdextension_godot_cannot_load_is_warned_about(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            (root / "bin").mkdir()
+            (root / "bin" / "terrain.gdextension").write_text("[configuration]\n", encoding="utf-8")
+            proc, _seen = self._export(
+                root, FGD_STUB_GDEXT_FAILED=json.dumps({"res://bin/terrain.gdextension": "failed"})
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn(
+                "GDExtension names are not reserved for bin/terrain.gdextension (failed)", proc.stdout + proc.stderr
+            )
+            silent, _seen = self._export(root, FGD_STUB_GDEXT_SILENT="1")
+            self.assertEqual(silent.returncode, 0, silent.stderr + silent.stdout)
+            self.assertIn(
+                "GDExtension names are not reserved for bin/terrain.gdextension (Godot did not list them",
+                silent.stdout + silent.stderr,
+            )
 
     def test_rewrite_scenes_needs_mangle_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

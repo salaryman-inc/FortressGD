@@ -209,6 +209,19 @@ jobs:
             echo "error: the GDScript mangler test was skipped" >&2
             exit 1
           fi
+      # #85: a small C GDExtension (tests/gdextension/probe.c), built against this
+      # Godot's own header: the editor lists the names it registers, both manglers
+      # keep them, and the mangled project still runs.
+      - name: GDExtension names under Godot
+        env:
+          FORTRESSGD_GODOT_TESTS: "1"
+        run: |
+          set -euo pipefail
+          python -m unittest -v tests.test_gdextension_names.GodotTests 2>&1 | tee "$RUNNER_TEMP/gdextension.log"
+          if grep -q "skipped" "$RUNNER_TEMP/gdextension.log"; then
+            echo "error: a GDExtension test under Godot was skipped" >&2
+            exit 1
+          fi
       # Both shader minifiers agree, minified shaders compile to the same uniforms
       # as the originals, and an editor export packs them minified (#32) and puts
       # back every script it mangled, byte for byte, even when it aborts.

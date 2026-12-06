@@ -15,6 +15,12 @@ from fortressgd.core.errors import NEXT_DOCTOR, NEXT_EXPORT, NEXT_INIT, UserErro
 from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.ini import upsert_ini_key  # noqa: F401  (also re-exported for callers)
 from fortressgd.core.kdf import aes_key_hex, secret_hash
+from fortressgd.core.gdextension_names import (
+    ExtensionNames,
+    collect_extension_names,
+    extension_warning,
+    project_extensions,
+)
 from fortressgd.core.macos_bundle import MacBundle
 from fortressgd.core.scene_rewrite import mangle_with_scenes
 from fortressgd.core.mangle import (
@@ -804,6 +810,7 @@ def export_preset(
             "after the export (codesign or rcodesign) before you notarize or ship it"
         )
     identifier_map: dict[str, str] = {}
+    extension_names = ExtensionNames()
     if mangle_on:
         raw_sources = {
             p.resolve().relative_to(root).as_posix(): p.read_bytes() for p in iter_gdscript_files(root)
@@ -813,6 +820,15 @@ def export_preset(
         addon_names = collect_scan_only_names(
             addon.read_text(encoding="utf-8") for addon in iter_scan_only_gdscript_files(root)
         )
+        # #85: the names the project's GDExtensions register are kept, as engine
+        # names are. The editor that exports lists them, from the project as it is
+        # (nothing is rewritten yet), with no secret or key in its environment.
+        extensions = project_extensions(root)
+        if extensions:
+            extension_names = collect_extension_names(root, binary, child_env, extensions)
+            addon_names |= set(extension_names.names)
+            if extension_names.failed:
+                warnings.append(extension_warning(extension_names.failed))
         if rewrite_scenes:
             # #34: names scenes reference are renamed too where the reference can be
             # followed, and the scenes, resources and project.godot are rewritten to
@@ -832,18 +848,6 @@ def export_preset(
             warnings.extend(
                 "cannot scan binary resource {0} for mangled names".format(rel)
                 for rel in binary_resource_paths(root)
-            )
-        extensions = sorted(
-            p.resolve().relative_to(root).as_posix()
-            for p in root.rglob("*.gdextension")
-            if ".godot" not in p.relative_to(root).parts
-        )
-        if extensions:
-            warnings.append(
-                "GDExtension classes are not in the mangler's reserved engine names ({0}): a "
-                "name your scripts declare that is also a member of an extension class is renamed "
-                "everywhere, bare uses of that member included; mark such names "
-                "## fortressgd:keep".format(", ".join(extensions))
             )
         for rel, text in mangled_sources.items():
             if text != sources[rel]:
@@ -991,7 +995,9 @@ def export_preset(
 
             written = write_export_source_map(root, artifact, secrethash, identifier_map)
             map_file = str(written)
-            mangle_summary = summary_line(analyze_project(root, rewrite_scenes=rewrite_scenes))
+            mangle_summary = summary_line(
+                analyze_project(root, rewrite_scenes=rewrite_scenes, extension_names=extension_names.names)
+            )
 
         if sign_packs:
             if zip_export:

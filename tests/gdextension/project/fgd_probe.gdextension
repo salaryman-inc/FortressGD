@@ -1,0 +1,8 @@
+[configuration]
+
+entry_symbol = "fgd_probe_init"
+compatibility_minimum = "4.5"
+
+[libraries]
+
+linux.x86_64 = "res://bin/libfgdprobe.so"
