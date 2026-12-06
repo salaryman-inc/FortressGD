@@ -183,6 +183,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     rep.add_argument("--json", action="store_true", help="print the full report as JSON")
     rep.add_argument("--all", action="store_true", help="list every name, not the first few per reason")
+    rep.add_argument(
+        "--no-godot",
+        action="store_true",
+        help="do not run Godot to list the names the project's GDExtensions register "
+        "(that loads their native libraries); those names are then counted as renamed",
+    )
     return parser
 
 
@@ -195,17 +201,23 @@ def cmd_mangle_report(args: argparse.Namespace) -> int:
     production = (cfg or {}).get("production") or {}
     mangle_on = bool(production.get("mangle_scripts", False))
     # #85: a project with GDExtensions has its extensions' names listed by a Godot
-    # editor (GODOT, FORTRESSGD_GODOT or godot on PATH), as export lists them.
+    # editor (find_godot_bin), as export lists them. That loads the extensions'
+    # libraries, so --no-godot skips it.
     from fortressgd.core.gdextension_names import ExtensionNames, collect_extension_names, project_extensions
 
     extensions = project_extensions(root)
     found = ExtensionNames()
-    if extensions:
+    if extensions and args.no_godot:
+        found = ExtensionNames(failed={rel: "--no-godot" for rel in extensions})
+    elif extensions:
         try:
             binary = find_godot_bin(os.environ)
         except UserError:
             found = ExtensionNames(
-                failed={rel: "no Godot editor found; set GODOT or FORTRESSGD_GODOT" for rel in extensions}
+                failed={
+                    rel: "no Godot editor found: set GODOT or FORTRESSGD_GODOT, or put godot on PATH"
+                    for rel in extensions
+                }
             )
         else:
             found = collect_extension_names(root, binary, os.environ, extensions)

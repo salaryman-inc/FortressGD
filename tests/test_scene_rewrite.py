@@ -505,6 +505,19 @@ class ExportTests(unittest.TestCase):
             self.assertIn("{0} stay readable".format(len(report.kept)), proc.stdout)
             self.assertIn("strike", report.kept)
 
+    def test_gdextension_names_are_kept_without_rewrite_scenes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp, rewrite=False)
+            (root / "terrain.gdextension").write_text("[configuration]\n", encoding="utf-8")
+            # gear is renamed in this branch unless an extension class has it.
+            self.assertIn("gear", analyze_project(root).renamed)
+            proc, _seen = self._export(root, FGD_STUB_GDEXT_NAMES=json.dumps({"gear": ["Terrain"]}))
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertNotIn("GDExtension", proc.stdout + proc.stderr)
+            mapping = self._map(root)
+            self.assertNotIn("gear", mapping)
+            self.assertIn("damage_log", mapping)
+
     def test_a_gdextension_godot_cannot_load_is_warned_about(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = self._project(tmp)

@@ -82,13 +82,40 @@ class CollectorOutputTests(unittest.TestCase):
             with self.subTest(raw=raw), self.assertRaises(ValueError):
                 parse_collector_output(raw, [])
 
-    def test_project_extensions_skip_dot_folders(self) -> None:
+    def test_project_extensions_are_the_ones_godot_scans(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for rel in ("a.gdextension", "bin/b.gdextension", ".godot/c.gdextension", ".hidden/d.gdextension", "e.txt"):
+            root = Path(tmp) / "game"
+            outside = Path(tmp) / "shared" / "steam"
+            outside.mkdir(parents=True)
+            (outside / "steam.gdextension").write_text("", encoding="utf-8")
+            for rel in (
+                "project.godot",
+                "a.gdextension",
+                "bin/b.gdextension",
+                ".godot/c.gdextension",
+                ".hidden/d.gdextension",
+                "bin/.e.gdextension",
+                # Godot skips a folder with a .gdignore, and another project.
+                "tools/.gdignore",
+                "tools/old.gdextension",
+                "vendor/godot-cpp/test/project/project.godot",
+                "vendor/godot-cpp/test/project/example.gdextension",
+                "notes.txt",
+            ):
                 (root / rel).parent.mkdir(parents=True, exist_ok=True)
                 (root / rel).write_text("", encoding="utf-8")
-            self.assertEqual(project_extensions(root), ["a.gdextension", "bin/b.gdextension"])
+            # A folder linked in from elsewhere is scanned, by its path in the project,
+            # and a link back up the tree is not followed forever.
+            (root / "addons").mkdir()
+            os.symlink(outside, root / "addons" / "steam")
+            os.symlink(root, root / "bin" / "loop")
+            self.assertEqual(
+                project_extensions(root), ["a.gdextension", "addons/steam/steam.gdextension", "bin/b.gdextension"]
+            )
+            mangle_gd = (plugin_source_dir() / "mangle.gd").read_text(encoding="utf-8")
+            body = mangle_gd[mangle_gd.index("static func _walk_gdextensions"):]
+            for rule in ('".gdignore"', '"project.godot"', 'begins_with(".")'):
+                self.assertIn(rule, body, "mangle.gd gdextension_paths skips what the Python side skips")
 
     def test_collector_env_has_no_secret_or_key(self) -> None:
         env = collector_env({name: "x" for name in gx.SECRET_ENV_NAMES} | {"PATH": "/bin", "XDG_CACHE_HOME": "/c"})
@@ -129,13 +156,18 @@ class CollectTests(unittest.TestCase):
                     str(log), json.dumps(RECORDED)
                 ),
             )
-            env = dict(os.environ, FORTRESSGD_SECRET="00" * 32, GODOT_SCRIPT_ENCRYPTION_KEY="11" * 32)
+            env = dict(os.environ, **{name: "11" * 32 for name in gx.SECRET_ENV_NAMES})
             found = collect_extension_names(root, str(editor), env)
             self.assertEqual(found.failed, {})
             self.assertTrue(set(SHARED) <= set(found.names))
             seen = json.loads(log.read_text(encoding="utf-8"))
-            self.assertEqual(seen["argv"][1:4], ["--headless", "--path", str(root)])
-            self.assertEqual(seen["argv"][4:6], ["--script", str(plugin_source_dir() / gx.COLLECTOR_NAME)])
+            argv = seen["argv"]
+            self.assertEqual(argv[1], "--headless")
+            self.assertEqual(argv[argv.index("--path") + 1], str(root))
+            self.assertEqual(argv[argv.index("--script") + 1], str(plugin_source_dir() / gx.COLLECTOR_NAME))
+            # Godot's log goes to the temporary folder, not to the game's user://logs.
+            log_file = Path(argv[argv.index("--log-file") + 1])
+            self.assertEqual(log_file.parent, Path(argv[argv.index("--") + 1]).parent)
             self.assertEqual(seen["argv"][-1], "res://fgd_probe.gdextension")
             for name in gx.SECRET_ENV_NAMES:
                 self.assertNotIn(name, seen["env"])
@@ -175,6 +207,19 @@ class CollectTests(unittest.TestCase):
                 found = collect_extension_names(root, str(editor), dict(os.environ))
             self.assertIn("did not finish", found.failed["fgd_probe.gdextension"])
 
+    def test_a_list_written_before_a_hang_counts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._project(tmp)
+            editor = _fake_editor(
+                Path(tmp) / "bin",
+                "open(sys.argv[sys.argv.index('--') + 1], 'w').write(json.dumps({0}))\n"
+                "time.sleep(30)".format(json.dumps(RECORDED)),
+            )
+            with mock.patch.object(gx, "COLLECT_TIMEOUT_SECONDS", 2):
+                found = collect_extension_names(root, str(editor), dict(os.environ))
+            self.assertEqual(found.failed, {})
+            self.assertIn("probe_level", found.names)
+
 
 class RecordedNamesTests(unittest.TestCase):
     """The mangler with the names Godot 4.6.2 reported for the probe (names.json)."""
@@ -212,7 +257,11 @@ class MangleReportCliTests(unittest.TestCase):
         env = base_env()
         for key in ("FORTRESSGD_GODOT", "GODOT", "GODOT_BIN"):
             env.pop(key, None)
-        env["PATH"] = os.pathsep.join(p for p in env.get("PATH", "").split(os.pathsep) if not shutil.which("godot", path=p))
+        env["PATH"] = os.pathsep.join(
+            p
+            for p in env.get("PATH", "").split(os.pathsep)
+            if not (shutil.which("godot", path=p) or shutil.which("godot4", path=p))
+        )
         env.update(extra)
         return env
 
@@ -237,6 +286,17 @@ class MangleReportCliTests(unittest.TestCase):
             proc = run_fortressgd("mangle-report", cwd=root, env=self._env())
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("note: names from fgd_probe.gdextension are not listed (no Godot editor found", proc.stdout)
+
+    def test_no_godot_runs_no_editor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "game"
+            shutil.copytree(PROJECT, root)
+            marker = Path(tmp) / "ran"
+            editor = _fake_editor(Path(tmp) / "bin", "open({0!r}, 'w').write('ran')".format(str(marker)))
+            proc = run_fortressgd("mangle-report", "--no-godot", cwd=root, env=self._env(GODOT=str(editor)))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertFalse(marker.exists(), "Godot must not run")
+            self.assertIn("note: names from fgd_probe.gdextension are not listed (--no-godot)", proc.stdout)
 
 
 class GodotTests(unittest.TestCase):
@@ -341,12 +401,27 @@ class GodotTests(unittest.TestCase):
         self.assertEqual(init.returncode, 0, init.stderr)
         (root / "addons" / "fgdtest").mkdir()
         shutil.copy2(ROOT / "tests" / "gd" / "run_gdextension_mangle.gd", root / "addons" / "fgdtest" / "driver.gd")
+        # One the editor did not load: its names cannot be listed, so a warning.
+        (root / "other.gdextension").write_text(
+            '[configuration]\nentry_symbol = "other_init"\ncompatibility_minimum = "4.5"\n\n'
+            '[libraries]\nwindows.x86_64 = "res://bin/other.dll"\n',
+            encoding="utf-8",
+        )
+        # One Godot does not scan (a .gdignore folder): neither listed nor warned about.
+        (root / "tools").mkdir()
+        (root / "tools" / ".gdignore").write_text("", encoding="utf-8")
+        shutil.copy2(root / "other.gdextension", root / "tools" / "old.gdextension")
         original = self._lines(self._run(root))
         proc = self._run(root, "res://addons/fgdtest/driver.gd")
         out = proc.stdout + proc.stderr
         names = [line for line in proc.stdout.splitlines() if line.startswith("FGD_NAMES ")]
         self.assertEqual(len(names), 1, out)
-        self.assertEqual(json.loads(names[0][len("FGD_NAMES "):]), {"names": RECORDED["names"], "failed": {}})
+        self.assertEqual(
+            json.loads(names[0][len("FGD_NAMES "):]),
+            {"names": RECORDED["names"], "failed": {"res://other.gdextension": "not loaded"}},
+        )
+        self.assertIn("GDExtension names are not reserved for res://other.gdextension (not loaded)", out)
+        self.assertNotIn("old.gdextension", out)
         mappings = [line for line in proc.stdout.splitlines() if line.startswith("FGD_MAPPING ")]
         self.assertEqual(len(mappings), 1, out)
         renamed = json.loads(mappings[0][len("FGD_MAPPING "):])

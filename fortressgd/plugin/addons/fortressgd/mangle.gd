@@ -908,17 +908,35 @@ static func collect_resource_reference_names() -> Dictionary:
 	return names
 
 
-## res:// paths of the project's *.gdextension files. Mirrors core/gdextension_names.py project_extensions.
+## res:// paths of the .gdextension files Godot would load, sorted. Like the
+## editor's scan, skips dot entries, folders with a .gdignore and nested
+## projects. Mirrors core/gdextension_names.py project_extensions.
 static func gdextension_paths() -> PackedStringArray:
 	var out := PackedStringArray()
-	var all_files := PackedStringArray()
-	_walk_all("res://", all_files)
-	for path in all_files:
-		var res_path: String = path
-		if res_path.ends_with(".gdextension"):
-			out.append(res_path)
+	_walk_gdextensions("res://", out, 0)
 	out.sort()
 	return out
+
+
+static func _walk_gdextensions(dir_path: String, out: PackedStringArray, depth: int) -> void:
+	# A linked folder can loop back; no project nests this deep.
+	if depth > 64:
+		return
+	var d := DirAccess.open(dir_path)
+	if d == null:
+		return
+	d.list_dir_begin()
+	var name := d.get_next()
+	while name != "":
+		if not name.begins_with("."):
+			var child := join_dir(dir_path, name)
+			if d.current_is_dir():
+				if not FileAccess.file_exists(join_dir(child, ".gdignore")) and not FileAccess.file_exists(join_dir(child, "project.godot")):
+					_walk_gdextensions(child, out, depth + 1)
+			elif name.ends_with(".gdextension"):
+				out.append(child)
+		name = d.get_next()
+	d.list_dir_end()
 
 
 ## res:// paths of *.scn / *.res files, which reference scanning cannot read.

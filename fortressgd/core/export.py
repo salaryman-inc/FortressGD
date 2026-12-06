@@ -825,7 +825,12 @@ def export_preset(
         # (nothing is rewritten yet), with no secret or key in its environment.
         extensions = project_extensions(root)
         if extensions:
-            extension_names = collect_extension_names(root, binary, child_env, extensions)
+            # Built from the caller's environment, not child_env, so no key added
+            # for Godot's export run can reach it; only the shared editor's cache.
+            collect_env = dict(env)
+            if "XDG_CACHE_HOME" in child_env:
+                collect_env["XDG_CACHE_HOME"] = child_env["XDG_CACHE_HOME"]
+            extension_names = collect_extension_names(root, binary, collect_env, extensions)
             addon_names |= set(extension_names.names)
             if extension_names.failed:
                 warnings.append(extension_warning(extension_names.failed))
