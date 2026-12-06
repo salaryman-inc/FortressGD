@@ -6,6 +6,8 @@ extends RefCounted
 const RESERVED_PATH := "res://addons/fortressgd/mangle_reserved.json"
 ## Every engine class member: never renamed (core/mangle.py ENGINE_MEMBERS_JSON_NAME).
 const ENGINE_MEMBERS_PATH := "res://addons/fortressgd/engine_members.json"
+## Lists the names the project's GDExtensions register (#85); core/gdextension_names.py runs it too.
+const FGDExtensionNames := preload("res://addons/fortressgd/gdextension_names.gd")
 const KEEP_PREFIX := "## fortressgd:keep"
 # v2: names are an HMAC under a key derived from the project secret, not a hash
 # of the public secret_hash. Must match core/mangle.py.
@@ -192,6 +194,15 @@ static func apply_project(key: String) -> Dictionary:
 	for addon_path in list_scan_only_gdscript_files():
 		addon_sources.append(FileAccess.get_file_as_string(addon_path))
 	exclude.merge(collect_scan_only_names(addon_sources))
+	# The names the project's GDExtensions register, as the editor loaded them.
+	# Mirrors core/export.py (which loads the ones the editor has not).
+	var extensions := gdextension_paths()
+	if not extensions.is_empty():
+		var found: Dictionary = FGDExtensionNames.collect(Array(extensions), false)
+		exclude.merge(found["names"])
+		var failed: Dictionary = found["failed"]
+		for ext_path in failed.keys():
+			push_warning("FortressGD: GDExtension names are not reserved for %s (%s): the editor did not load it, so a name your scripts declare that is also a member of one of its classes is renamed everywhere; mark such names ## fortressgd:keep" % [ext_path, failed[ext_path]])
 	for res_path in binary_resource_paths():
 		push_warning("FortressGD: cannot scan binary resource %s for mangled names" % res_path)
 	var result := mangle_sources(files, key, exclude)
@@ -895,6 +906,48 @@ static func collect_resource_reference_names() -> Dictionary:
 			var found: RegExMatch = m
 			names[found.get_string()] = true
 	return names
+
+
+## res:// paths of the .gdextension files Godot would load, sorted. Like the
+## editor's scan, skips dot entries, folders with a .gdignore and nested
+## projects. Mirrors core/gdextension_names.py project_extensions.
+static func gdextension_paths() -> PackedStringArray:
+	var out := PackedStringArray()
+	_walk_gdextensions("res://", out, 0, {})
+	out.sort()
+	return out
+
+
+static func _walk_gdextensions(dir_path: String, out: PackedStringArray, depth: int, seen_links: Dictionary) -> void:
+	# The depth cap is a backstop: linked folders are followed once each, and
+	# never when they lead back up to a folder being walked.
+	if depth > 64:
+		return
+	var d := DirAccess.open(dir_path)
+	if d == null:
+		return
+	var here := ProjectSettings.globalize_path(dir_path).simplify_path()
+	d.list_dir_begin()
+	var name := d.get_next()
+	while name != "":
+		if not name.begins_with("."):
+			var child := join_dir(dir_path, name)
+			if d.current_is_dir():
+				var follow := not FileAccess.file_exists(join_dir(child, ".gdignore")) and not FileAccess.file_exists(join_dir(child, "project.godot"))
+				if follow and d.is_link(name):
+					var target := d.read_link(name)
+					if target.is_relative_path():
+						target = here.path_join(target)
+					target = target.simplify_path()
+					if seen_links.has(target) or here == target or here.begins_with(target + "/"):
+						follow = false
+					seen_links[target] = true
+				if follow:
+					_walk_gdextensions(child, out, depth + 1, seen_links)
+			elif name.ends_with(".gdextension"):
+				out.append(child)
+		name = d.get_next()
+	d.list_dir_end()
 
 
 ## res:// paths of *.scn / *.res files, which reference scanning cannot read.

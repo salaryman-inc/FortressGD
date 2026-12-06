@@ -1,0 +1,36 @@
+{
+ "failed": {},
+ "format": 1,
+ "names": {
+  "FgdProbe": [
+   "FgdProbe"
+  ],
+  "PROBE_FAST": [
+   "FgdProbe"
+  ],
+  "PROBE_LIMIT": [
+   "FgdProbe"
+  ],
+  "PROBE_SLOW": [
+   "FgdProbe"
+  ],
+  "ProbeMode": [
+   "FgdProbe"
+  ],
+  "get_probe_level": [
+   "FgdProbe"
+  ],
+  "probe_fired": [
+   "FgdProbe"
+  ],
+  "probe_level": [
+   "FgdProbe"
+  ],
+  "probe_ping": [
+   "FgdProbe"
+  ],
+  "set_probe_level": [
+   "FgdProbe"
+  ]
+ }
+}

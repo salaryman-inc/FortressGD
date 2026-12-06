@@ -1,0 +1,6 @@
+; A project with one GDExtension (../probe.c), for tests/test_gdextension_names.py.
+config_version=5
+
+[application]
+
+config/name="GDExtension names"

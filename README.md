@@ -46,8 +46,8 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - Never rewrites scripts under `addons/`; names an addon mentions stay unmangled in your scripts
 - Leaves names alone that it cannot follow: members accessed on other objects, names in string literals, `@export` vars, and names used in scenes, resources and `project.godot`
 - With `[production].rewrite_scenes` (opt-in, CLI exports only) it also renames `@export` vars, editor-connected signals and methods, animation tracks and autoloads, and rewrites the `.tscn`, `.tres` and `project.godot` that use them for Godot's run. Names it cannot trace to a script (in strings, on engine nodes, in binary resources) stay. Export and `verify` check that no renamed name is left in a packed scene. Renamed `@export` vars change the keys of custom resources the game saves with `ResourceSaver`, so saves from builds with other names lose those fields (DESIGN.md §9.2)
-- Never renames a name the engine also defines (members such as `velocity`, `text`, `play`; globals such as `OK`, `smoothstep`), since a script may use the engine's by bare name. Common names such as `delta` and `value` therefore stay readable. Members of GDExtension classes are not covered; export warns when a project has a `.gdextension`
-- `fortressgd mangle-report` lists every name left readable, the rule that kept it and the file that triggered it (no secret needed); `export` prints a one-line summary
+- Never renames a name the engine also defines (members such as `velocity`, `text`, `play`; globals such as `OK`, `smoothstep`), since a script may use the engine's by bare name. Common names such as `delta` and `value` therefore stay readable. The same goes for the classes and members your project's GDExtensions register: export asks the editor that exports to load each `.gdextension` and list them first, and warns, naming the extension, when one does not load there (no library for that OS, for example)
+- `fortressgd mangle-report` lists every name left readable, the rule that kept it and the file that triggered it (no secret needed; for GDExtension names it runs a Godot editor unless given `--no-godot`); `export` prints a one-line summary
 - Writes the source map (`*.fortressgd.map.json`) to `.fortressgd/maps/` in the project, never inside the pack or next to the artifact: the map reverses all mangling, and build folders get uploaded whole. `fortressgd init` suggests git-ignoring `.fortressgd/`, and `verify` fails if a map sits next to an artifact
 
 **Nameless bytecode** (off by default)
@@ -454,7 +454,7 @@ fortressgd templates list
 fortressgd export --preset NAME
 fortressgd package --preset NAME --out PATH.dmg|PATH.pkg [--identity ID] [--installer-identity ID] [--entitlements PLIST] [--notarize [--keychain-profile NAME]]
 fortressgd verify PATH.pck|PATH.exe|PATH.zip|PATH.app [--executable PATH] [--map FILE]
-fortressgd mangle-report [--json] [--all]
+fortressgd mangle-report [--json] [--all] [--no-godot]
 ```
 
 Every command accepts `--secret-file PATH`. `--platform` is repeatable (`--platform linux --platform windows`).
@@ -470,7 +470,7 @@ Every command accepts `--secret-file PATH`. `--platform` is repeatable (`--platf
 | `export` | Production export with derived AES key (and dialect/mangle/sign when enabled), then `verify` when `verify_on_export` is true, which also byte-scans the executable next to a separate `.pck`. |
 | `package` | On a Mac: verify the macOS app `export` wrote, sign a copy, wrap it in a `.dmg` or `.pkg`, notarize it when asked, and check that the result holds the verified pack (see [.dmg and .pkg](#dmg-and-pkg)). |
 | `verify` | List packed paths and fail (exit 2) on leaked files, unencrypted scripts, shader comments, and bytes that must not ship: secret material, and on protected builds FortressGD fingerprints, KeyDot anchor strings and a stock pack header in a dialect build. `--executable PATH` byte-scans the game executable as well. With `rewrite_scenes`, fails on a renamed name left in a packed scene or resource; `--map FILE` names the source map when it is not the one export wrote for this artifact. Reports the file and offset, never a secret value. |
-| `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, engine class member, `class_name`, `fortressgd:keep`) with the file responsible. With `rewrite_scenes` on, reports what that export renames. Needs no secret. `--json` for the full report, `--all` for every name. |
+| `mangle-report` | List the script names mangling leaves readable, grouped by the rule that keeps each one (scene/resource reference, `@export`, `obj.name` access, string literal, addon, engine class member, GDExtension class member, `class_name`, `fortressgd:keep`) with the file responsible. With `rewrite_scenes` on, reports what that export renames. Needs no secret. A project with a `.gdextension` has its extensions' names listed by a Godot editor (`FORTRESSGD_GODOT`, `GODOT`, `GODOT_BIN`, or `godot`/`godot4` on `PATH`), which loads their native libraries; `--no-godot` skips that, and the report notes the extensions it did not list (`extensions_failed` in `--json`). `--json` for the full report, `--all` for every name. |
 | `verify` | List packed paths; fail on leaked excludes, shipped `.pdb` files or source maps next to the artifact, shaders that still contain comments, unencrypted bodies in an encrypted pack, leftover debug tables, or bad signatures. |
 
 Exit codes: `0` ok, `1` config/user error, `2` verify/policy failure, `3` tool or engine build failure. Errors print `error: …` and `Run: <next command>`.

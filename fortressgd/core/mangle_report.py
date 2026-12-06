@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable, Mapping
 
 from fortressgd.core.mangle import (
     base_reserved_names,
@@ -34,7 +35,8 @@ ADDON = "named in an addon script"
 CLASS_NAME = "class_name"
 KEEP = "marked fortressgd:keep"
 ENGINE = "also an engine class member"
-REASONS = (SCENE, EXPORT, FOREIGN, STRING, ADDON, ENGINE, CLASS_NAME, KEEP)
+EXTENSION = "also a GDExtension class member"
+REASONS = (SCENE, EXPORT, FOREIGN, STRING, ADDON, ENGINE, EXTENSION, CLASS_NAME, KEEP)
 _SKIPPED_REASON = {"@export": EXPORT, "class_name": CLASS_NAME, "fortressgd:keep": KEEP}
 
 
@@ -43,6 +45,9 @@ class MangleReport:
     renamed: list[str] = field(default_factory=list)
     # name -> reason -> project-relative files that triggered it
     kept: dict[str, dict[str, list[str]]] = field(default_factory=dict)
+    # .gdextension path -> why its names could not be listed (#85): names its
+    # classes declare are counted as renamed, as an export would rename them.
+    extensions_failed: dict[str, str] = field(default_factory=dict)
 
     def by_reason(self) -> dict[str, dict[str, list[str]]]:
         """reason -> name -> files, in REASONS order. A name can appear under several."""
@@ -54,7 +59,12 @@ class MangleReport:
 
     def to_json(self) -> str:
         return json.dumps(
-            {"renamed": self.renamed, "kept": self.kept, "reasons": list(REASONS)},
+            {
+                "renamed": self.renamed,
+                "kept": self.kept,
+                "reasons": list(REASONS),
+                "extensions_failed": self.extensions_failed,
+            },
             indent=2,
             sort_keys=True,
         ) + "\n"
@@ -64,13 +74,22 @@ def _relpath(root: Path, path: Path) -> str:
     return path.resolve().relative_to(root.resolve()).as_posix()
 
 
-def analyze_project(root: Path, *, rewrite_scenes: bool = False) -> MangleReport:
+def analyze_project(
+    root: Path,
+    *,
+    rewrite_scenes: bool = False,
+    extension_names: Iterable[str] = (),
+    extensions_failed: Mapping[str, str] | None = None,
+) -> MangleReport:
     """Classify every name the project's scripts declare: renamed, or kept and why.
 
     ``rewrite_scenes`` (#34): names that scenes and resources reference are kept
     only where the rewrite cannot follow the reference, @export variables are
     renamed, and autoload names are candidates too, as in ``fortressgd export``.
+    ``extension_names`` (#85): the names the project's GDExtensions register
+    (core/gdextension_names.py), kept as ``fortressgd export`` keeps them.
     """
+    extension = set(extension_names)
     root = Path(root)
     sources = {_relpath(root, p): p.read_text(encoding="utf-8") for p in iter_gdscript_files(root)}
     addons = {
@@ -101,12 +120,15 @@ def analyze_project(root: Path, *, rewrite_scenes: bool = False) -> MangleReport
     engine_kept: dict[str, set[str]] = {}
     foreign: dict[str, set[str]] = {}
     strings: dict[str, set[str]] = {}
+    declared_in: dict[str, set[str]] = {}
     for rel, text in sorted(sources.items()):
         file_skipped: dict[str, set[str]] = {}
         candidates |= collect_user_identifiers(text, file_skipped, include_exports=rewrite_scenes)
         declared = collect_user_identifiers(text, include_exports=rewrite_scenes, reserved=base_reserved_names())
         for name in declared & engine:
             engine_kept.setdefault(name, set()).add(rel)
+        for name in declared & extension:
+            declared_in.setdefault(name, set()).add(rel)
         for name, reasons in file_skipped.items():
             for reason in reasons:
                 skipped.setdefault(name, {}).setdefault(_SKIPPED_REASON[reason], set()).add(rel)
@@ -121,6 +143,9 @@ def analyze_project(root: Path, *, rewrite_scenes: bool = False) -> MangleReport
         for reason, index in ((SCENE, scenes), (ADDON, addon_index), (FOREIGN, foreign), (STRING, strings)):
             if name in index:
                 kept.setdefault(name, {})[reason] = set(index[name])
+        if name in extension:
+            # An autoload name is declared in project.godot, not in a script.
+            kept.setdefault(name, {})[EXTENSION] = set(declared_in.get(name) or {"project.godot"})
     renamed = sorted(candidates - set(kept))
     for name, files in engine_kept.items():
         kept.setdefault(name, {})[ENGINE] = files
@@ -135,6 +160,7 @@ def analyze_project(root: Path, *, rewrite_scenes: bool = False) -> MangleReport
             name: {reason: sorted(files) for reason, files in reasons.items()}
             for name, reasons in sorted(kept.items())
         },
+        extensions_failed=dict(sorted((extensions_failed or {}).items())),
     )
 
 
@@ -148,6 +174,11 @@ def format_report(report: MangleReport, *, mangle_on: bool = True, limit: int = 
     lines = []
     if not mangle_on:
         lines.append("note: [production].mangle_scripts is false; exports rename nothing.")
+    for rel, reason in report.extensions_failed.items():
+        lines.append(
+            "note: names from {0} are not listed ({1}); export renames a name your scripts "
+            "share with its classes.".format(rel, reason)
+        )
     lines.append("renamed: {0} name(s)".format(len(report.renamed)))
     lines.append("kept readable: {0} name(s)".format(len(report.kept)))
     for reason, names in report.by_reason().items():

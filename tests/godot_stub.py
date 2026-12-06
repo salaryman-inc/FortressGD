@@ -43,6 +43,12 @@ Environment switches (set by the test before running `fortressgd export`):
 - FGD_STUB_NO_ARTIFACT=1: write nothing.
 - FGD_STUB_EXE_TEXT: with FGD_STUB_SIBLING=1 or FGD_STUB_MACOS=1, text to put in
   the executable (a planted fingerprint or anchor string).
+- Run with --script (the GDExtension name collector, #85), the stub writes the
+  collector's JSON instead of an artifact: FGD_STUB_GDEXT_NAMES is its "names"
+  (JSON, default {}) and FGD_STUB_GDEXT_FAILED its "failed" (JSON object of
+  res:// path -> reason, default {}). FGD_STUB_GDEXT_SILENT=1 writes nothing and
+  exits 1. FGD_STUB_GDEXT_LOG names a file to write the collector's argv and
+  environment variable names to.
 - FGD_STUB_MACOS=1: write a macOS app bundle as Godot's macOS exporter does, a
   .zip holding Game.app or, for an output path ending in .app, the folder:
   Contents/Info.plist, Contents/MacOS/Game and Contents/Resources/Game.pck. It
@@ -189,7 +195,32 @@ def build_pack(root: Path, files: list[str]) -> bytes:
     return make_gdpc(files, flags=PACK_DIR_ENCRYPTED, aes_key=key, contents=contents, file_flags=file_flags)
 
 
+def answer_collector(argv: list[str]) -> None:
+    """Play gdextension_names.gd: argv is godot ... --script <gd> -- <out> <res://x>..."""
+    import json
+
+    log = os.environ.get("FGD_STUB_GDEXT_LOG")
+    if log:
+        Path(log).write_text(json.dumps({"argv": argv, "env": sorted(os.environ)}), encoding="utf-8")
+    if os.environ.get("FGD_STUB_GDEXT_SILENT") == "1":
+        raise SystemExit(1)
+    out = Path(argv[argv.index("--") + 1])
+    out.write_text(
+        json.dumps(
+            {
+                "format": 1,
+                "names": json.loads(os.environ.get("FGD_STUB_GDEXT_NAMES", "{}")),
+                "failed": json.loads(os.environ.get("FGD_STUB_GDEXT_FAILED", "{}")),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
 def write_artifact(argv: list[str]) -> None:
+    if "--script" in argv:
+        answer_collector(argv)
+        return
     if os.environ.get("FGD_STUB_NO_ARTIFACT") == "1":
         return
     out = _output_path(argv)
