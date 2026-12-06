@@ -395,6 +395,43 @@ class GodotTests(unittest.TestCase):
         _mangle(renamed, set())
         self.assertNotEqual(self._lines(self._run(renamed)), original)
 
+    def test_the_plugin_finds_the_extensions_python_finds(self) -> None:
+        # Linked folders, one linking back up, two links to one folder, and the
+        # folders Godot skips: mangle.gd gdextension_paths lists what
+        # project_extensions lists.
+        root = self._project("walk")
+        shared = self.tmp / "shared"
+        (shared / "steam" / "sub").mkdir(parents=True)
+        (shared / "steam" / "steam.gdextension").write_text("", encoding="utf-8")
+        (shared / "steam" / "sub" / "deep.gdextension").write_text("", encoding="utf-8")
+        os.symlink("../..", shared / "steam" / "sub" / "up")
+        os.symlink(shared / "steam", root / "steam_a")
+        os.symlink(shared / "steam", root / "steam_b")
+        for rel in ("tools/.gdignore", "tools/old.gdextension", "vendor/project.godot", "vendor/x.gdextension"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text("", encoding="utf-8")
+        (root / "list.gd").write_text(
+            "extends SceneTree\n\n\nfunc _init() -> void:\n"
+            '\tprint("FGD_PATHS " + JSON.stringify(Array(preload("res://addons/fortressgd/mangle.gd").gdextension_paths())))\n'
+            "\tquit()\n",
+            encoding="utf-8",
+        )
+        init = run_fortressgd("init", cwd=root)
+        self.assertEqual(init.returncode, 0, init.stderr)
+        proc = self._run(root, "res://list.gd")
+        lines = [line for line in proc.stdout.splitlines() if line.startswith("FGD_PATHS ")]
+        self.assertEqual(len(lines), 1, proc.stdout + proc.stderr)
+        listed = [path[len("res://"):] for path in json.loads(lines[0][len("FGD_PATHS "):])]
+        python = project_extensions(root)
+        self.assertIn("fgd_probe.gdextension", python)
+        self.assertNotIn("tools/old.gdextension", python)
+        self.assertNotIn("vendor/x.gdextension", python)
+        self.assertEqual(len(listed), len(set(listed)), listed)
+        self.assertLessEqual(len(listed), len(python) + 2, listed)
+        # Each folder reached through a link is listed under one of the links.
+        real = {os.path.realpath(root / rel) for rel in listed}
+        self.assertEqual(real, {os.path.realpath(root / rel) for rel in python})
+
     def test_the_editor_plugin_keeps_them_too(self) -> None:
         root = self._project("plugin")
         init = run_fortressgd("init", cwd=root)

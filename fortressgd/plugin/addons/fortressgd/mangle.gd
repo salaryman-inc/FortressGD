@@ -913,26 +913,37 @@ static func collect_resource_reference_names() -> Dictionary:
 ## projects. Mirrors core/gdextension_names.py project_extensions.
 static func gdextension_paths() -> PackedStringArray:
 	var out := PackedStringArray()
-	_walk_gdextensions("res://", out, 0)
+	_walk_gdextensions("res://", out, 0, {})
 	out.sort()
 	return out
 
 
-static func _walk_gdextensions(dir_path: String, out: PackedStringArray, depth: int) -> void:
-	# A linked folder can loop back; no project nests this deep.
+static func _walk_gdextensions(dir_path: String, out: PackedStringArray, depth: int, seen_links: Dictionary) -> void:
+	# The depth cap is a backstop: linked folders are followed once each, and
+	# never when they lead back up to a folder being walked.
 	if depth > 64:
 		return
 	var d := DirAccess.open(dir_path)
 	if d == null:
 		return
+	var here := ProjectSettings.globalize_path(dir_path).simplify_path()
 	d.list_dir_begin()
 	var name := d.get_next()
 	while name != "":
 		if not name.begins_with("."):
 			var child := join_dir(dir_path, name)
 			if d.current_is_dir():
-				if not FileAccess.file_exists(join_dir(child, ".gdignore")) and not FileAccess.file_exists(join_dir(child, "project.godot")):
-					_walk_gdextensions(child, out, depth + 1)
+				var follow := not FileAccess.file_exists(join_dir(child, ".gdignore")) and not FileAccess.file_exists(join_dir(child, "project.godot"))
+				if follow and d.is_link(name):
+					var target := d.read_link(name)
+					if target.is_relative_path():
+						target = here.path_join(target)
+					target = target.simplify_path()
+					if seen_links.has(target) or here == target or here.begins_with(target + "/"):
+						follow = false
+					seen_links[target] = true
+				if follow:
+					_walk_gdextensions(child, out, depth + 1, seen_links)
 			elif name.ends_with(".gdextension"):
 				out.append(child)
 		name = d.get_next()
