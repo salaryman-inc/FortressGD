@@ -24,6 +24,8 @@ on:
       - "fortressgd/docker/**"
       - "fortressgd/generator/**"
       - "fortressgd/core/export.py"
+      - "fortressgd/core/godot_iv.py"
+      - "fortressgd/core/kdf.py"
       - "fortressgd/core/gdc.py"
       - "fortressgd/core/pack_dialect.py"
       - "fortressgd/core/templates.py"
@@ -43,6 +45,7 @@ on:
       - "fortressgd/core/patches.py"
       - "tests/test_unpackers.py"
       - "tests/nameless_check.py"
+      - "tests/pack_diff.py"
       - "fortressgd/core/string_table.py"
       - "tests/strings_check.py"
       - ".github/workflows/e2e.yml"
@@ -345,6 +348,15 @@ jobs:
           # no KeyDot anchor, whole or in pieces (#20).
           fortressgd verify --executable build/linux/game.x86_64 build/linux/game.pck
           fortressgd verify --executable build/windows/game.exe build/windows/game.pck
+          # An unchanged project exports to the same bytes, so a Steam (SteamPipe) or
+          # other delta update sends nothing for it: export sets the preset's IV seed
+          # (DESIGN.md §5.2). pack_diff names any file that differs, and says whether
+          # only its IV did.
+          cp build/linux/game.pck "$RUNNER_TEMP/first.pck"
+          cp build/linux/game.x86_64 "$RUNNER_TEMP/first.x86_64"
+          fortressgd export --preset Linux
+          PYTHONPATH="$GITHUB_WORKSPACE" python -m tests.pack_diff --project . "$RUNNER_TEMP/first.pck" build/linux/game.pck
+          cmp "$RUNNER_TEMP/first.x86_64" build/linux/game.x86_64
           # export restores export_presets.cfg, so the derived key is never left on disk.
           git diff --no-index --exit-code "$RUNNER_TEMP/presets.before" export_presets.cfg
 

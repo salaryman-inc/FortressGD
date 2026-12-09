@@ -17,6 +17,19 @@ CLI = ROOT / "bin" / "fortressgd"
 SAMPLE_PROJECT = ROOT / "testdata" / "sample_project"
 
 
+def export_fae(body: bytes, key: bytes, secret: bytes, tag: str = "4.6.2", key_epoch: int = 0) -> bytes:
+    """An encrypted pack body as `fortressgd export` has Godot write it: the
+    FileAccessEncrypted blob with the IV Godot derives from the preset seed export
+    sets (core/godot_iv.py), which `verify` checks."""
+    from fortressgd.core.godot_iv import file_iv
+    from fortressgd.core.kdf import pack_iv_seed
+    from fortressgd.core.pack_dialect import encrypt_fae_directory
+    from fortressgd.generator.dialect import derive_dialect_salt
+
+    seed = pack_iv_seed(secret, derive_dialect_salt(secret, tag, key_epoch=key_epoch))
+    return encrypt_fae_directory(body, key, file_iv(seed, body))
+
+
 def base_env() -> dict[str, str]:
     env = os.environ.copy()
     env.pop("FORTRESSGD_SECRET", None)

@@ -14,6 +14,11 @@ that `verify` can read, like a real export would:
 - FGD_STUB_IGNORE_PARAMS=1: an official editor, which ignores the variable and
   writes a stock pack. It also ignores FORTRESSGD_NAMELESS.
 
+Encrypted bodies get the IV Godot gives them: derived from the exported preset's
+`seed` and the plaintext when the seed is not 0 (core/godot_iv.py), random when it
+is 0 or unset, Godot's default. FGD_STUB_RANDOM_IV=1 plays an exporter that ignores
+the seed.
+
 With FGD_STUB_GDSC=1, each packed .gdc gets a real GDScript token buffer,
 encrypted with the pack key as Godot encrypts it. It is nameless when
 FORTRESSGD_NAMELESS=1, as the shared editor writes it (#73), unless the stub
@@ -62,6 +67,8 @@ import sys
 from pathlib import Path
 
 from fortressgd.core.config import key_epoch, load_path
+from fortressgd.core.errors import UserError
+from fortressgd.core.export import find_preset, parse_export_presets
 from fortressgd.core.gdc import (
     NAMELESS_ENV,
     STRING_VARIANTS,
@@ -73,6 +80,7 @@ from fortressgd.core.gdc import (
     VARIANT_STRING_NAME,
     encode_gdsc,
 )
+from fortressgd.core.godot_iv import file_iv
 from fortressgd.core.pack import PACK_DIR_ENCRYPTED, PACK_FILE_ENCRYPTED
 from fortressgd.core.pack_dialect import (
     PACK_PARAMS_ENV,
@@ -141,7 +149,19 @@ def _output_path(argv: list[str]) -> Path | None:
     return Path(argv[-1])
 
 
-def build_pack(root: Path, files: list[str]) -> bytes:
+def preset_seed(root: Path, preset_name: str | None) -> int:
+    """The `seed` Godot reads for the exported preset; 0 when it is unset."""
+    presets = root / "export_presets.cfg"
+    if preset_name is None or not presets.is_file():
+        return 0
+    try:
+        preset = find_preset(parse_export_presets(presets.read_text(encoding="utf-8")), preset_name)
+    except UserError:
+        return 0
+    return int(str(preset.get("seed") or "0"))
+
+
+def build_pack(root: Path, files: list[str], seed: int = 0) -> bytes:
     shaders = [
         f for f in files if f.lower().endswith((".gdshader", ".gdshaderinc")) and (root / f).is_file()
     ]
@@ -152,7 +172,15 @@ def build_pack(root: Path, files: list[str]) -> bytes:
     # Like Godot: encrypt with GODOT_SCRIPT_ENCRYPTION_KEY, which fortressgd export sets.
     env_key = os.environ.get("GODOT_SCRIPT_ENCRYPTION_KEY", "")
     key = bytes.fromhex(env_key) if env_key else dialect_key_for_secret(secret, tag, key_epoch=epoch)
-    contents = {f: encrypt_fae_directory((root / f).read_bytes(), key, bytes(16)) for f in shaders}
+    if os.environ.get("FGD_STUB_RANDOM_IV") == "1":
+        seed = 0
+
+    def encrypt(body: bytes) -> bytes:
+        # EditorExportPlatform::_encrypt_and_store_data: a seeded IV, or a random one.
+        iv = file_iv(seed, body) if seed else os.urandom(16)
+        return encrypt_fae_directory(body, key, iv)
+
+    contents = {f: encrypt((root / f).read_bytes()) for f in shaders}
     file_flags = {f: PACK_FILE_ENCRYPTED for f in shaders}
     if os.environ.get("FGD_STUB_RESOURCES") == "1":
         stale = os.environ.get("FGD_STUB_STALE_DIR", "")
@@ -160,7 +188,7 @@ def build_pack(root: Path, files: list[str]) -> bytes:
         for f in files:
             if f.lower().endswith((".tscn", ".tres")) or f == "project.godot":
                 if (source / f).is_file():
-                    contents[f] = encrypt_fae_directory((source / f).read_bytes(), key, bytes(16))
+                    contents[f] = encrypt((source / f).read_bytes())
                     file_flags[f] = PACK_FILE_ENCRYPTED
     if os.environ.get("FGD_STUB_GDSC") == "1":
         nameless = (
@@ -178,7 +206,7 @@ def build_pack(root: Path, files: list[str]) -> bytes:
                     token_count=2,
                     constants=constants,
                 )
-                contents[f] = encrypt_fae_directory(body, key, bytes(16))
+                contents[f] = encrypt(body)
                 file_flags[f] = PACK_FILE_ENCRYPTED
     if (cfg.get("production") or {}).get("dialect", False):
         if os.environ.get("FGD_STUB_BAKED_DIALECT") == "1":
@@ -234,7 +262,7 @@ def write_artifact(argv: list[str]) -> None:
         sys.stderr.write("ERROR: Prepare Template: The given export path doesn't exist.\n")
         raise SystemExit(1)
     files = [f for f in os.environ.get("FGD_STUB_FILES", "main.tscn,main.gdc").split(",") if f]
-    pack = build_pack(root, files)
+    pack = build_pack(root, files, preset_seed(root, argv[-2] if len(argv) >= 2 else None))
     if os.environ.get("FGD_STUB_MACOS") == "1":
         _write_macos_bundle(out, pack, root)
     elif os.environ.get("FGD_STUB_SIBLING") == "1":

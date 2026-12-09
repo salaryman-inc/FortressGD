@@ -43,7 +43,7 @@ from fortressgd.core.string_table import (
     string_key_for_secret,
 )
 from tests.gdpc_fixture import embed_exe, make_gdpc
-from tests.support import run_fortressgd, write_godot_stub
+from tests.support import export_fae, run_fortressgd, write_godot_stub
 
 try:
     from compression import zstd as _zstd  # type: ignore[import-not-found]  # noqa: F401
@@ -191,7 +191,7 @@ class VerifyCliTests(unittest.TestCase):
             root = Path(tmp)
             secret = self._derived_key_project(root)
             key = dialect_key_for_secret(secret, "4.6.2")
-            body = encrypt_fae_directory(b"// secret technique\nshader_type spatial;\n", key, bytes(16))
+            body = export_fae(b"// secret technique\nshader_type spatial;\n", key, secret)
             pck = root / "game.pck"
             pck.write_bytes(make_gdpc(
                 ["main.tscn", "fx/a.gdshader"], contents={"fx/a.gdshader": body},
@@ -274,11 +274,11 @@ class VerifyCliTests(unittest.TestCase):
         bodies = {"main.tscn": b"[gd_scene format=3]\n", "main.gdc": b"GDSC" + bytes(32), "icon.png": b"\x89PNG" + bytes(64)}
         contents = {}
         file_flags = {}
-        for i, (path, body) in enumerate(bodies.items()):
+        for path, body in bodies.items():
             if path in plaintext:
                 contents[path] = body
             else:
-                contents[path] = encrypt_fae_directory(body, key, bytes([i]) * 16)
+                contents[path] = export_fae(body, key, secret)
                 file_flags[path] = PACK_FILE_ENCRYPTED
         return make_gdpc(
             list(bodies), flags=PACK_DIR_ENCRYPTED, aes_key=key, contents=contents, file_flags=file_flags
@@ -529,7 +529,8 @@ class VerifyCliTests(unittest.TestCase):
     def _nameless_encrypted_pack(self, root: Path, body: bytes, *, key: bytes | None) -> Path:
         """dialect = false, nameless on; main.gdc body encrypted with the derived key."""
         pck = root / "game.pck"
-        enc = encrypt_fae_directory(body, key, bytes(range(16, 32))) if key else body
+        secret = secret_bytes_from_hex(read_secret_file(root / ".fortressgd.secret"))
+        enc = export_fae(body, key, secret) if key else body
         pck.write_bytes(
             make_gdpc(
                 ["main.tscn", "main.gdc"],
@@ -775,9 +776,7 @@ class VerifyCliTests(unittest.TestCase):
                     flags=PACK_DIR_ENCRYPTED,
                     aes_key=key,
                     contents={
-                        "main.gdc": encrypt_fae_directory(
-                            encode_gdsc(["x"], nameless=True), key, bytes(range(16, 32))
-                        )
+                        "main.gdc": export_fae(encode_gdsc(["x"], nameless=True), key, secret)
                     },
                     file_flags={"main.gdc": PACK_FILE_ENCRYPTED},
                 )

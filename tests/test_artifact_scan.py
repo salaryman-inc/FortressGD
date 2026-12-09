@@ -31,7 +31,7 @@ from fortressgd.core.secret import read_secret_file, secret_bytes_from_hex
 from fortressgd.core.string_table import string_key_for_secret
 from fortressgd.core.version import SUPPORTED_GODOT
 from tests.gdpc_fixture import embed_exe, make_gdpc
-from tests.support import run_fortressgd, write_godot_stub
+from tests.support import export_fae, run_fortressgd, write_godot_stub
 
 TAG = "4.6.2"
 STOCK_HEADER = b"GDPC" + bytes([3, 0, 0, 0, 4, 0, 0, 0])
@@ -213,7 +213,7 @@ class VerifyScanCliTests(unittest.TestCase):
             flags=PACK_DIR_ENCRYPTED,
             aes_key=key,
             contents={
-                "main.tscn": encrypt_fae_directory(b"[gd_scene format=3]\n", key, bytes(16)),
+                "main.tscn": export_fae(b"[gd_scene format=3]\n", key, secret, TAG),
                 "icon.png": b"\x89PNG" + _random(256) + planted + _random(256),
             },
             file_flags={"main.tscn": PACK_FILE_ENCRYPTED},
