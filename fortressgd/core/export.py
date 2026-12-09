@@ -14,7 +14,7 @@ from fortressgd.core.config import key_epoch, load_path
 from fortressgd.core.errors import NEXT_DOCTOR, NEXT_EXPORT, NEXT_INIT, UserError
 from fortressgd.core.gdc import NAMELESS_ENV
 from fortressgd.core.ini import upsert_ini_key  # noqa: F401  (also re-exported for callers)
-from fortressgd.core.kdf import aes_key_hex, secret_hash
+from fortressgd.core.kdf import aes_key_hex, pack_iv_seed, secret_hash
 from fortressgd.core.gdextension_names import (
     ExtensionNames,
     collect_extension_names,
@@ -702,6 +702,11 @@ def export_preset(
         "encryption_include_filters",
         _quote_ini(encryption_include_for_preset(preset)),
     )
+    # A non-zero seed makes Godot derive each file's IV from the seed and the file,
+    # so an unchanged file encrypts to the same bytes in every export. With 0, its
+    # default, every file gets a random IV and every update re-sends the whole pack
+    # (Steam's SteamPipe, any delta patcher). DESIGN.md §5.2.
+    modified = upsert_ini_key(modified, "preset.{0}".format(index), "seed", str(pack_iv_seed(secret, salt)))
     if macos_codesign_off:
         # sign_packs writes the index signature into the pack after Godot's run,
         # which would break the code signature Godot gave the app.

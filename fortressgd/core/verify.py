@@ -1,5 +1,5 @@
 """Verify: stock GDPC leak-check, dialect parse, byte scan, nameless bytecode,
-encrypted string constants, pack signatures."""
+encrypted string constants, pack signatures, deterministic file IVs."""
 
 from __future__ import annotations
 
@@ -22,6 +22,8 @@ from fortressgd.core.filters import (
     sidecar_source_map_leaks,
 )
 from fortressgd.core.gdc import CompressedGdscError, has_debug_name_tables
+from fortressgd.core.godot_iv import IV_LEN, file_iv
+from fortressgd.core.kdf import pack_iv_seed
 from fortressgd.core.pack import (
     PACK_DIR_ENCRYPTED,
     PACK_FILE_ENCRYPTED,
@@ -47,6 +49,7 @@ from fortressgd.core.pack_sign import (
     verify_index,
 )
 from fortressgd.core.string_table import check_gdsc_strings, string_key_for_secret
+from fortressgd.generator.dialect import derive_dialect_salt
 
 
 # magic, version, major, minor, patch (u32 each), then pack flags.
@@ -91,6 +94,8 @@ def verify_artifact(
     renamed_names (rewrite_scenes): fail if a packed scene, resource or
     project.binary still holds one of these original names.
     sign_packs: require a valid Ed25519 signature over the pack index.
+    With the secret, an encrypted file body must carry the IV Godot derives from
+    the preset seed `fortressgd export` sets, not a random one (random_iv_path).
     executable: also byte-scan this file (the game executable) like the artifact.
 
     The artifact, and the executable when given, are scanned for secret material
@@ -174,6 +179,18 @@ def verify_artifact(
     if result.leaks or result.scan_hits:
         return result
 
+    if secret is not None and godot_tag:
+        seed = pack_iv_seed(secret, derive_dialect_salt(secret, godot_tag, key_epoch=key_epoch))
+        random_iv = random_iv_path(data, listing, body_key, seed)
+        if random_iv is not None:
+            raise VerifyError(
+                "random IVs on encrypted files in {0} (checked {1}): every export then "
+                "changes every encrypted byte, and a Steam or other delta update sends "
+                "the whole pack again. Export with this version of fortressgd export, "
+                "which sets the preset's IV seed".format(artifact.name, random_iv),
+                NEXT_DOCTOR,
+            )
+
     if nameless_bytecode:
         named = named_gdc_paths(data, listing, body_key)
         if named:
@@ -222,6 +239,28 @@ def verify_artifact(
                 NEXT_DOCTOR,
             )
     return result
+
+
+def random_iv_path(data: bytes, listing: PackListing, aes_key: bytes | None, seed: int) -> str | None:
+    """
+    The path of an encrypted body whose IV is not the one Godot derives from `seed`
+    and its plaintext (core/godot_iv.py), or None when it is, or nothing is encrypted.
+
+    Godot applies the preset seed to every file of an export, so one body shows
+    whether the export used it: project.binary when encrypted (export always
+    encrypts it), else the smallest encrypted body, so the check stays cheap with
+    the pure-Python AES.
+    """
+    encrypted = [item for item in listing.files if item.flags & PACK_FILE_ENCRYPTED]
+    if not encrypted:
+        return None
+    probe = next(
+        (item for item in encrypted if item.path.replace("res://", "", 1) == "project.binary"),
+        None,
+    ) or min(encrypted, key=lambda item: (item.size, item.path))
+    plaintext = _packed_body(data, listing, probe, aes_key, "file IVs")
+    stored_iv = listing.blob(data, probe)[24 : 24 + IV_LEN]
+    return None if stored_iv == file_iv(seed, plaintext) else probe.path
 
 
 def _stock_dir_encrypted(data: bytes, offset: int) -> bool:

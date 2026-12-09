@@ -60,3 +60,27 @@ def fgd_kdf_1(secret: bytes, dialect_salt: bytes) -> bytes:
 def aes_key_hex(secret: bytes, dialect_salt: bytes) -> str:
     """64 lowercase hex chars of FGD-KDF-1(secret, salt)."""
     return fgd_kdf_1(secret, dialect_salt).hex()
+
+
+# HKDF-SHA256 info for the export preset's IV seed (DESIGN.md §5.2, "IV seed").
+FGD_IV_SEED_INFO = b"fortressgd.pack.ivseed.v1"
+# Godot reads the preset's `seed` through a Variant int (int64), so the seed stays
+# below 2**63 to round-trip export_presets.cfg as a positive number.
+_IV_SEED_MASK = (1 << 63) - 1
+
+
+def pack_iv_seed(secret: bytes, dialect_salt: bytes) -> int:
+    """
+    The export preset `seed` that `fortressgd export` sets: 63 bits of
+    HKDF-SHA256(secret, salt=dialect_salt, info="fortressgd.pack.ivseed.v1"),
+    never 0 (Godot draws a random IV for every file when the seed is 0).
+
+    Not a key: Godot derives each file's IV from this seed and the file's plaintext,
+    so an unchanged file encrypts to the same bytes in every export.
+    """
+    if len(secret) != SECRET_BYTES:
+        raise ValueError("secret must be {0} bytes".format(SECRET_BYTES))
+    if len(dialect_salt) != SALT_LEN:
+        raise ValueError("dialect_salt must be {0} bytes".format(SALT_LEN))
+    raw = hkdf_sha256(secret, dialect_salt, FGD_IV_SEED_INFO, 8)
+    return (int.from_bytes(raw, "little") & _IV_SEED_MASK) or 1

@@ -31,6 +31,7 @@ Start with leak checks on the official editor — no Docker, no custom templates
 - The project secret itself never ships: no template or pack contains it, so extracting a build's key does not reveal the secret or the signing seed. That key does open every build of the project for the same Godot version and key epoch, until you bump `key_epoch` or rotate the secret
 - Custom `template_release` binaries, relinked per project in a prebuilt build image: `templates build` compiles one generated file and relinks instead of compiling Godot (see [Templates](#templates-and-build-images))
 - CLI injects the derived key for one export process only; it is never written to `export_presets.cfg`
+- **Small updates:** export sets the preset's IV seed (derived from the secret), so an unchanged file encrypts to the same bytes in every export and Steam or another delta updater only sends what changed. `verify` fails on a pack with random IVs. See [Steam and other delta updates](#steam-and-other-delta-updates)
 
 **Per-project pack dialect** (optional, on by default in the example config)
 
@@ -258,6 +259,8 @@ fortressgd verify build/game.pck      # the same check, for CI or a copied artif
 
 Godot encrypts a file's contents only when its path matches the preset's **Encryption Include Filters**, and an empty filter encrypts no contents at all, only the file list. So when that filter is empty, `export` sets it to `*` for its run and every file body is encrypted. A filter you set yourself is kept, for example to leave large media unencrypted for load speed; scripts must still match it. Missing templates print the exact `templates build` command to run.
 
+`export` also sets the preset's **seed** for its run, so Godot derives each file's IV from the seed and the file instead of drawing a random one. See [Steam and other delta updates](#steam-and-other-delta-updates).
+
 The exported pack's directory is encrypted with that derived key, so `verify` reads it with the project secret and the `godot` version from `.fortressgd.toml`. Without the secret, `verify` exits 1 and says so. In a pack with an encrypted directory, `verify` exits 2 if no file body is encrypted (the empty-filter mistake) or if any script body is unencrypted; `[filters].include` exempts a path.
 
 ### Full production (dialect + mangling)
@@ -290,6 +293,24 @@ On a host other than Linux, build or point at a patched editor yourself with `FO
 With mangling on, unmarked string `call` / `rpc` / `set` fail the export. Use Callables, or mark a required string API:
 
 ```gdscript
+### Steam and other delta updates
+
+Valve's [review guidance](https://partner.steamgames.com/doc/store/review_process) advises against encrypting game assets because "encrypted assets can cause large updates when you make a new build". It is advice, not a review rule. SteamPipe [splits each file into ~1 MB chunks](https://partner.steamgames.com/doc/sdk/uploading) and sends only the chunks that do not match the previous build. The cost comes from encryption that changes bytes that did not change. Stock Godot does that: with the export preset's `seed` at 0, its default, every encrypted file gets a new random IV on every export, so any update re-sends the whole pack.
+
+`fortressgd export` sets a non-zero seed derived from the secret, `key_epoch` and Godot tag. Godot then derives each file's IV from that seed and the file itself:
+
+- An unchanged file encrypts to the same bytes, so the update does not include it.
+- A changed file changes only itself. Each file is encrypted on its own, so a change does not spill into its neighbours.
+- `verify` fails on a pack whose files have random IVs, and e2e exports the sample project twice with real Godot and requires identical packs.
+
+What still makes an update large:
+
+- **A new `key_epoch`, secret or Godot version.** Each changes the pack key, so every file changes. Bump `key_epoch` with major releases, not patches.
+- **Turning a production option on or off.** `encrypt_strings`, `mangle_scripts`, `nameless_bytecode` or `rewrite_scenes` changes every script or scene they touch. Mangled names come from the secret, so they stay the same between exports.
+- **Changing FortressGD versions** can rename more or fewer identifiers (see `key_epoch` above).
+- **A file that changes size** moves every file after it in the pack. SteamPipe looks for chunks it already has, but Valve does not say how well it follows data that moved, so expect some extra chunks around a resized file.
+- **Very large packs.** Valve suggests keeping a pack file to one or two GB at most. For a large game, split content into packs per level or DLC and load them with `ProjectSettings.load_resource_pack`.
+
 ## fortressgd:keep
 call("public_mod_hook")
 ```
@@ -430,7 +451,7 @@ cache_dir = "~/.cache/fortressgd"
 | `production.plain_strings` | With `encrypt_strings`: literals to leave as plain text, each matched against a literal's whole text. Default `[]`. |
 | `production.rewrite_scenes` | With `mangle_scripts`: also rename names that scenes, resources and `project.godot` reference where the reference leads to a game script (properties set on scripted nodes, `@export` vars, editor connections, animation tracks of a mixer in the scene, autoloads), and rewrite those files for Godot's run; they are restored afterwards. Off by default. CLI exports only: an editor export with it on aborts. A compressed binary `.scn` / `.res` fails the export. Custom resources the game saves store renamed `@export` names. `export` and `verify` fail if a packed scene or resource still holds a renamed name (`verify` reads the export's source map, or `--map FILE`). See DESIGN.md §9.2. |
 | `production.sign_packs` | Ed25519 signature over the pack index. |
-| `production.key_epoch` | Integer, default `0`. Changes only the pack AES key (and the `encrypt_strings` key); the pack format, signing key and mangled names stay the same (mangled names also depend on the FortressGD version: a newer release can reserve more engine names, so build a patch with the version that built its game). Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. |
+| `production.key_epoch` | Integer, default `0`. Changes only the pack AES key (and the `encrypt_strings` key); the pack format, signing key and mangled names stay the same (mangled names also depend on the FortressGD version: a newer release can reserve more engine names, so build a patch with the version that built its game). Bump it for a new release line so a key extracted from one release does not open the next; rebuild templates afterwards (their names gain `-e<N>`). Patch or DLC packs must use the same epoch as the game that loads them. A new epoch re-encrypts every file, so the next Steam update is a full download. |
 | `production.verify_on_export` | Keep true (the default when absent). `export` then runs the same check as `fortressgd verify` on the artifact, or on the `<name>.pck` next to an executable without an embedded pack, and exits 2 on a leak. `.zip` exports are not supported yet. |
 | `filters.exclude` | Extra exclude globs (forced excludes still apply). |
 | `filters.include` | Allowlist that overrides a forced exclude. |

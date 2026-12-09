@@ -48,7 +48,7 @@ Rotation (below) replaces everything the secret derives. To limit what one extra
 2. Rebuild templates (`fortressgd templates build`, or the Action with `key_epoch: "N"`). Their names gain `-eN`.
 3. Export and ship as usual.
 
-Only the pack AES key changes. The secret, `secret_hash`, mangled names, the pack format and the signing key stay the same, so CI secrets need no update and source maps stay comparable. Which names are mangled also depends on the FortressGD version (a release can reserve more engine names), so build patch and DLC scripts with the version that built the game. Packs made for one epoch do not load in templates for another: a patch or DLC pack must use the epoch of the game it is loaded into. Keep old epochs' templates if you still build patches for those releases.
+Only the pack AES key changes. The secret, `secret_hash`, mangled names, the pack format and the signing key stay the same, so CI secrets need no update and source maps stay comparable. Which names are mangled also depends on the FortressGD version (a release can reserve more engine names), so build patch and DLC scripts with the version that built the game. Packs made for one epoch do not load in templates for another: a patch or DLC pack must use the epoch of the game it is loaded into. Keep old epochs' templates if you still build patches for those releases. A new epoch re-encrypts every file, so the first update of the new line is a full download on Steam and other delta updaters; bump it with major releases rather than every patch.
 
 ## Rotation runbook
 
@@ -75,7 +75,7 @@ What changes: the derived AES key, the pack dialect, the mangled names, the pack
    fortressgd export --preset Linux
    fortressgd verify build/game.pck
    ```
-5. **Ship the whole build.** The executable and every pack must come from the same secret. Patch-only updates that ship a new pack against an old executable will not load.
+5. **Ship the whole build.** The executable and every pack must come from the same secret. Patch-only updates that ship a new pack against an old executable will not load. Every encrypted byte changes, so players download the whole game again.
 6. **Revoke the old value** in every store and CI secret that held it.
 
 If the old secret leaked, assume builds made with it can be decrypted with stock tools and that the pack layout is known. Rotation protects future builds, not ones already shipped.

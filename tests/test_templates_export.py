@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from fortressgd.core.kdf import aes_key_hex, secret_hash
+from fortressgd.core.kdf import aes_key_hex, pack_iv_seed, secret_hash
 from fortressgd.core.pack_dialect import dialect_params_for_secret, format_pack_params
 from fortressgd.core.secret import read_secret_file
 from fortressgd.core.templates import (
@@ -214,6 +214,56 @@ class TemplatesExportCliTests(unittest.TestCase):
             self.assertIn('encryption_include_filters="*.gdc, *.tscn, project.binary"', seen)
             self.assertNotIn('encryption_include_filters="*"', seen)
             self.assertEqual((root / "export_presets.cfg").read_text(encoding="utf-8"), presets)
+
+    def test_export_sets_the_derived_iv_seed_for_one_run(self) -> None:
+        # Godot gives every encrypted file a random IV when the preset seed is 0, its
+        # default, so every export would rewrite every encrypted byte (DESIGN.md §5.2).
+        for existing in ("", "seed=0\n", "seed=12345\n"):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, False)
+                presets = PRESETS.replace("encrypt_pck=false\n", existing + "encrypt_pck=false\n")
+                (root / "export_presets.cfg").write_text(presets, encoding="utf-8")
+                self._cache_linux_template(root)
+                secret = bytes.fromhex(read_secret_file(root / ".fortressgd.secret"))
+                expected = pack_iv_seed(secret, derive_dialect_salt(secret, "4.6.2"))
+                self.assertNotEqual(expected, 0)
+                self.assertLess(expected, 1 << 63)
+                seen = self._export_and_read_presets_seen_by_godot(root)
+                section = seen.split("[preset.0.options]")[0]
+                seeds = [line for line in section.splitlines() if line.startswith("seed=")]
+                self.assertEqual(seeds, ["seed={0}".format(expected)])
+                self.assertEqual((root / "export_presets.cfg").read_text(encoding="utf-8"), presets)
+
+    def test_unchanged_project_exports_to_identical_bytes(self) -> None:
+        # What a chunk-based updater (Steam's SteamPipe) needs: no new bytes when
+        # nothing changed. The stub encrypts like Godot, from the preset seed.
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                packs = []
+                for _ in range(2):
+                    proc = self._export_with_stub(root, FGD_STUB_GDSC="1")
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    # dialect = true exports the pack alone (--export-pack), as game.pck.
+                    artifacts = sorted((root / "build").iterdir())
+                    self.assertEqual(len(artifacts), 1, artifacts)
+                    packs.append(artifacts[0].read_bytes())
+                self.assertEqual(packs[0], packs[1])
+
+    def test_export_verify_fails_on_random_ivs(self) -> None:
+        # An exporter that ignores the seed: verify_on_export names the problem.
+        for dialect in (False, True):
+            with self.subTest(dialect=dialect), tempfile.TemporaryDirectory() as tmp:
+                root = self._project(tmp)
+                self._set_dialect(root, dialect)
+                proc = self._export_with_stub(root, FGD_STUB_GDSC="1", FGD_STUB_RANDOM_IV="1")
+                combined = proc.stdout + proc.stderr
+                self.assertEqual(proc.returncode, 2, combined)
+                self.assertIn("random IVs on encrypted files in game.", combined)
+                self.assertIn("(checked main.gdc)", combined)
+                self.assertIn("delta update", combined)
 
     def test_missing_templates_prints_build_command(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
